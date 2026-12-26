@@ -366,6 +366,12 @@ for label in labels:
 
 if rest:
     count = 0
+    # LaunchEvents is how launchd starts these two on VFS events: com.apple.cache_delete's deleted daemon takes the
+    # kernel's low-disk event from com.apple.dispatch.vfs and runs the purge callbacks, and com.apple.deleted_helper
+    # registers the one that deletes /private/var/dirs_cleaner (the /tmp, /var/run, /var/mobile/tmp and /var/boot
+    # trees swapped there at every boot). Without the LaunchEvents the trash is never reclaimed and the data volume
+    # fills.
+    LAUNCH_EVENT_JOBS = ('com.apple.deleted_helper', 'com.apple.cache_delete')
     rest_jobs = [(src, name) for name in sorted(os.listdir(src))]
     if os.path.isdir(angels):
         rest_jobs += [(angels, name) for name in sorted(os.listdir(angels))]
@@ -380,6 +386,8 @@ if rest:
             continue
         for key in ('RunAtLoad', 'KeepAlive', 'StartInterval', 'StartCalendarInterval', 'WatchPaths',
                     'QueueDirectories', 'StartOnMount', 'LaunchEvents', '_Conclave', '_LimitLoadToDeviceTree'):
+            if key == 'LaunchEvents' and label in LAUNCH_EVENT_JOBS:
+                continue
             job.pop(key, None)
         job['StandardErrorPath'] = '/dev/console'
         job['StandardOutPath'] = '/dev/console'

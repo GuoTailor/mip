@@ -1264,7 +1264,11 @@ cmd_ops2(const char *path, int n, uint32_t seed, int per)
 				return 0;
 			}
 			err = apfs_w_io_write(&w.dev, w.bs, l);
-			apfs_w_io_done(&w, l, err);
+			if (err == 0) {
+				err = apfs_w_io_done(&w, l, err);
+			} else {
+				(void)apfs_w_io_done(&w, l, err);
+			}
 			if (err != 0) {
 				fprintf(stderr, "io write: %d\n", err);
 				return 1;

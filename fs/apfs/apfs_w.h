@@ -152,6 +152,9 @@ void apfs_w_obj_init(uint8_t *blk, uint64_t oid, apfs_xid_t xid, uint32_t type, 
 /* Would the free queues grow past what their trees may hold, were the transaction to go on? (Commit now, then.) */
 bool apfs_w_queues_full(struct apfs_w *w);
 
+/* The free queues as apfs_w_queues_full sees them: main records/limit, ip records/limit, chunks, cibs */
+void apfs_w_fq_stats(struct apfs_w *w, uint64_t out[6]);
+
 /* Blocks free for allocation now (those freed in this transaction come back after the next commit) */
 uint64_t apfs_w_space(struct apfs_w *w);
 
@@ -168,7 +171,8 @@ int apfs_w_commit(struct apfs_w *w);
 void apfs_w_set_deferred(struct apfs_w *w, bool on);
 struct apfs_wiolist *apfs_w_take_io(struct apfs_w *w);
 int apfs_w_io_write(const struct apfs_dev *dev, uint32_t bs, const struct apfs_wiolist *l);
-void apfs_w_io_done(struct apfs_w *w, struct apfs_wiolist *l, int err);
+/* Says the writes went out (or not): the newest durable transaction's blocks go back to the bitmaps */
+int apfs_w_io_done(struct apfs_w *w, struct apfs_wiolist *l, int err);
 
 /* A virtual object identifier, from the container's nx_next_oid */
 uint64_t apfs_w_next_oid(struct apfs_w *w);

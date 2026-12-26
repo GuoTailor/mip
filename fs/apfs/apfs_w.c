@@ -1176,17 +1176,28 @@ apfs_w_queues_full(struct apfs_w *w)
 			continue;
 		}
 		/*
-		 * What the commit adds itself: the internal pool's queue a block for every chunk bitmap and chunk-info
-		 * block it moves; the main queue the old blocks of what is written anew (a margin). The main queue's tree
-		 * is kept to half its limit.
+		 * What the commit adds itself: the internal pool's queue a block for every chunk bitmap, chunk-info
+		 * block and bitmap-ring slot it moves; the main queue the old blocks of what is written anew (a margin).
+		 * The main queue's tree is kept to half its limit.
 		 */
-		extra = q == APFS_SFQ_IP ? w->chunk_count + w->cib_count + 8 : 512;
+		extra = q == APFS_SFQ_IP ? w->chunk_count + w->cib_count + SM(w)->sm_ip_bm_size_in_blocks : 512;
 		need = (w->fq[q].count + extra + per - 1) / per;
 		if (need > (q == APFS_SFQ_IP ? limit : (limit + 1) / 2)) {
 			return true;
 		}
 	}
 	return false;
+}
+
+void
+apfs_w_fq_stats(struct apfs_w *w, uint64_t out[6])
+{
+	out[0] = w->fq[APFS_SFQ_MAIN].count;
+	out[1] = SM(w)->sm_fq[APFS_SFQ_MAIN].sfq_tree_node_limit;
+	out[2] = w->fq[APFS_SFQ_IP].count;
+	out[3] = SM(w)->sm_fq[APFS_SFQ_IP].sfq_tree_node_limit;
+	out[4] = w->chunk_count;
+	out[5] = w->cib_count;
 }
 
 static int
@@ -1314,13 +1325,24 @@ apfs_w_io_write(const struct apfs_dev *dev, uint32_t bs, const struct apfs_wioli
 	return err;
 }
 
-void
+int
 apfs_w_io_done(struct apfs_w *w, struct apfs_wiolist *l, int err)
 {
+	int ferr = 0;
+
 	if (l != NULL && err == 0 && l->xid > w->durable) {
 		w->durable = l->xid;
+		/*
+		 * The transaction is on the medium: what it freed is free again, its records taken from the queues
+		 * before the next commit builds them (they need not ride into its trees: the one on the medium names
+		 * them freed no longer).
+		 */
+		if ((ferr = fq_flush(w, APFS_SFQ_IP)) == 0) {
+			ferr = fq_flush(w, APFS_SFQ_MAIN);
+		}
 	}
 	io_free(l, w->bs);
+	return err != 0 ? err : ferr;
 }
 
 int

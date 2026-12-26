@@ -83,6 +83,9 @@
 #define APFS_RW_RESERVE         512             /* blocks an operation must find free (its metadata's worst case) */
 #define APFS_RW_MAX_XATTR       (16u << 20)
 #define APFS_RW_IO_MAX          (1u << 20)      /* one device request */
+#define RW_VQ_LOW_BYTES_MIN     (256ull << 20)  /* free-space thresholds: at least 256 MB, at most 1 GB, else 5% */
+#define RW_VQ_LOW_BYTES_MAX     (1ull << 30)
+#define RW_VQ_REPOST_NS         (30ull * NSEC_PER_SEC)
 
 static LCK_GRP_DECLARE(apfs_rw_grp, "apfs-rw");
 
@@ -111,11 +114,14 @@ struct apfs_rwmount {
 	uint64_t             rm_dirty_at;       /* since (mach_absolute_time): the first of them */
 	bool                 rm_commit_now;     /* it has grown too big to wait for its age */
 	bool                 rm_broken;         /* half of an operation is in it: never committed */
+	int                  rm_broken_error;
 	const char          *rm_broken_why;
 	bool                 rm_stopping;
 	bool                 rm_committer_on;
 	struct apfs_rwnode **rm_hash;
 	uint32_t             rm_mount_time, rm_last_mtime;
+	uint32_t             rm_vq_flags;       /* VQ_* free-space flags last reported for this volume */
+	uint64_t             rm_vq_posted_ns;   /* when they were last posted to the VFS event knotes */
 	uint64_t             rm_commits, rm_commit_us, rm_commit_us_max, rm_ops, rm_fsyncs, rm_purged;
 	/* where the time goes (microseconds, counts): kern.apfs_rw */
 	uint64_t             rm_t_dread, rm_n_dread, rm_t_dwrite, rm_n_dwrite, rm_t_flush, rm_n_flush;
@@ -407,6 +413,82 @@ static int rw_commit(struct apfs_rwmount *rm, bool push);
 static int rw_push_cb(vnode_t vp, void *arg);
 
 /*
+ * What the volume says of its free space to the rest of the system: the VQ_* flags CacheDelete's lowSpaceVolumes()
+ * asks for with fsctl(2) (the APFS volume query, 'h' 24), and a VFS event when they change. CacheDelete's deleted
+ * daemon takes the event from launchd and runs the purge callbacks, among them deleted_helper's orphan directories
+ * (dirs_cleaner's trash: /tmp, /var/run, /var/mobile/tmp and /var/boot swapped there at each boot); without the flags
+ * and the event the trash is never reclaimed and the data volume fills.
+ */
+static uint32_t
+rw_vq_flags(const struct apfs_rwmount *rm, uint64_t free_blocks)
+{
+	uint64_t bs = rm->rm_w.bs != 0 ? rm->rm_w.bs : 4096;
+	uint64_t total = rm->rm_w.block_count * bs;
+	uint64_t free = free_blocks * bs;
+	uint64_t low = total / 20;
+	uint32_t flags = 0;
+
+	if (low < RW_VQ_LOW_BYTES_MIN) {
+		low = RW_VQ_LOW_BYTES_MIN;
+	}
+	if (low > RW_VQ_LOW_BYTES_MAX) {
+		low = RW_VQ_LOW_BYTES_MAX;
+	}
+	if (free < low * 2) {
+		flags |= VQ_NEARLOWDISK;
+	}
+	if (free < low) {
+		flags |= VQ_LOWDISK;
+	}
+	if (free < low / 2) {
+		flags |= VQ_VERYLOWDISK;
+	}
+	return flags;
+}
+
+static void
+rw_space_notice(struct apfs_rwmount *rm)
+{
+	uint64_t free_blocks, now_ns = 0;
+	uint32_t flags, old;
+	bool post;
+
+	absolutetime_to_nanoseconds(mach_absolute_time(), &now_ns);
+	rw_lock(rm);
+	free_blocks = apfs_w_space(&rm->rm_w);
+	flags = rw_vq_flags(rm, free_blocks);
+	old = rm->rm_vq_flags;
+	post = flags != old || (flags != 0 && (rm->rm_vq_posted_ns == 0 ||
+	    now_ns - rm->rm_vq_posted_ns >= RW_VQ_REPOST_NS));
+	rm->rm_vq_flags = flags;
+	if (post) {
+		rm->rm_vq_posted_ns = now_ns;
+	}
+	rw_unlock(rm);
+	if (post) {
+		vfs_event_signal(NULL, flags != 0 ? (flags | VQ_FREE_SPACE_CHANGE) : VQ_FREE_SPACE_CHANGE, 0);
+	}
+}
+
+/* The data volume's low-space flags for its sibling read-only volumes (the root "/" is asked by CacheDelete). */
+uint32_t
+apfs_rw_space_flags(void)
+{
+	struct apfs_rwmount *rm;
+	uint32_t flags = 0;
+
+	lck_mtx_lock(&apfs_rw_list_lock);
+	rm = apfs_rw_mounts;
+	if (rm != NULL) {
+		rw_lock_shared(rm);
+		flags = rw_vq_flags(rm, apfs_w_space(&rm->rm_w));
+		rw_unlock_shared(rm);
+	}
+	lck_mtx_unlock(&apfs_rw_list_lock);
+	return flags;
+}
+
+/*
  * May an operation change the volume now, with BLOCKS of data besides? Called with the lock held exclusive, returns
  * with it so; when the transaction must be committed first (to give back what it freed, or because it has grown),
  * the lock is let go of meanwhile.
@@ -462,6 +544,7 @@ rw_commit(struct apfs_rwmount *rm, bool push)
 		error = rm->rm_broken ? EIO : 0;
 		rw_unlock(rm);
 		lck_mtx_unlock(&rm->rm_cmtx);
+		rw_space_notice(rm);
 		return error;
 	}
 	t0 = mach_absolute_time();
@@ -482,9 +565,11 @@ rw_commit(struct apfs_rwmount *rm, bool push)
 	}
 	if (error != 0) {
 		rm->rm_broken = true;
+		rm->rm_broken_error = error;
 		rm->rm_broken_why = "a commit";
 		rw_unlock(rm);
 		lck_mtx_unlock(&rm->rm_cmtx);
+		rw_space_notice(rm);
 		return error;
 	}
 	l = apfs_w_take_io(&rm->rm_w);
@@ -492,12 +577,13 @@ rw_commit(struct apfs_rwmount *rm, bool push)
 	/* the writes, without the lock */
 	error = l != NULL ? apfs_w_io_write(&rm->rm_dev, rm->rm_w.bs, l) : 0;
 	rw_lock_at(rm, "rw_commit (after the writes)");
-	apfs_w_io_done(&rm->rm_w, l, error);
+	error = apfs_w_io_done(&rm->rm_w, l, error);
 	if (error != 0) {
 		rm->rm_broken = true;
+		rm->rm_broken_error = error;
 		rm->rm_broken_why = "a commit's writes";
-		printf("apfs-rw: a commit's writes failed (%d): nothing more is written to this volume; it stays as the last "
-		    "commit whose writes went out\n", error);
+		printf("apfs-rw: a commit's writes failed (%d, %s): nothing more is written to this volume; it stays as the last "
+		    "commit whose writes went out\n", error, rm->rm_w.why != NULL ? rm->rm_w.why : "");
 	} else {
 		apfs_w_trim(&rm->rm_w, APFS_RW_KEEP_BLOCKS);
 		absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
@@ -509,6 +595,7 @@ rw_commit(struct apfs_rwmount *rm, bool push)
 	}
 	rw_unlock(rm);
 	lck_mtx_unlock(&rm->rm_cmtx);
+	rw_space_notice(rm);
 	return error;
 }
 
@@ -1982,6 +2069,7 @@ apfs_rw_readlink(struct vnop_readlink_args *ap)
 #define RW_APFSIOC_SET_SYNCROOT         _IOW('J', 72, uint32_t)
 #define RW_APFSIOC_GET_SYNCROOT         _IOR('J', 72, uint32_t)
 #define RW_APFSIOC_PARENT_SYNCROOT      _IOR('J', 74, uint64_t)
+#define RW_APFSIOC_VOLUME_FLAGS         _IOR('h', 24, uint32_t) /* the VQ_* flags CacheDelete's lowSpaceVolumes() asks */
 #define RAMFSIOC_GET_DOCID              _IOR('r', 1, uint32_t)
 #define RAMFSIOC_SET_DOCID              _IOW('r', 2, uint32_t)
 #define RAMFSIOC_GET_GENCOUNT           _IOR('r', 3, uint32_t)
@@ -2026,6 +2114,11 @@ apfs_rw_ioctl(struct vnop_ioctl_args *ap)
 	int error;
 
 	switch (ap->a_command) {
+	case RW_APFSIOC_VOLUME_FLAGS:
+		rw_lock_shared(rm);
+		*value = rw_vq_flags(rm, apfs_w_space(&rm->rm_w));
+		rw_unlock_shared(rm);
+		return 0;
 	case RW_APFSIOC_MARK_PURGEABLE:
 	case RW_APFSIOC_MAINTAIN_DIR_STATS:
 		return 0;
@@ -2151,7 +2244,7 @@ rw_purge(vnode_t vp, struct apfs_rwnode *node)
 		(void)ubc_setsize(vp, 0);
 	}
 	rw_lock(rm);
-	if (node->n_orphan && !rm->rm_broken) {
+	if (node->n_orphan && !rm->rm_broken && rw_may_change(rm, 0) == 0) {
 		uint64_t t0 = mach_absolute_time();
 
 		rw_begin(rm);
@@ -2608,6 +2701,7 @@ apfs_rw_mount(mount_t mp, vnode_t devvp, const char *path, int volume, vfs_conte
 	printf("apfs-rw: %s mounted read-write: volume %d \"%s\", %llu blocks, %llu free, transaction %llu; %llu orphans "
 	    "purged\n", path, rm->rm_volume, apfs_wvol_name(&rm->rm_v), (unsigned long long)rm->rm_w.block_count,
 	    (unsigned long long)apfs_w_space(&rm->rm_w), (unsigned long long)rm->rm_w.xid, (unsigned long long)rm->rm_purged);
+	rw_space_notice(rm);
 	return 0;
 }
 
@@ -2828,17 +2922,30 @@ apfs_rw_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused i
 
 	lck_mtx_lock(&apfs_rw_list_lock);
 	for (struct apfs_rwmount *rm = apfs_rw_mounts; rm != NULL && used < 4000; rm = rm->rm_next) {
+		uint64_t fq[6];
+
 		used += (size_t)snprintf(buf + used, 8192 - used,
 		    "%s: xid %llu, %llu free of %llu, %llu commits (%llu ms, longest %llu ms), %llu ops, %llu fsyncs, %llu purged, "
-		    "%llu blocks held (%llu dirty)%s%s%s\n", vfs_statfs(rm->rm_mp)->f_mntonname, (unsigned long long)rm->rm_w.xid,
+		    "%llu blocks held (%llu dirty)", vfs_statfs(rm->rm_mp)->f_mntonname, (unsigned long long)rm->rm_w.xid,
 		    (unsigned long long)apfs_w_space(&rm->rm_w), (unsigned long long)rm->rm_w.block_count,
 		    (unsigned long long)rm->rm_commits, (unsigned long long)rm->rm_commit_us / 1000,
 		    (unsigned long long)rm->rm_commit_us_max / 1000, (unsigned long long)rm->rm_ops,
 		    (unsigned long long)rm->rm_fsyncs, (unsigned long long)rm->rm_purged, (unsigned long long)rm->rm_w.nblocks,
-		    (unsigned long long)rm->rm_w.ndirty, rm->rm_broken ? ", BROKEN at " : "",
-		    rm->rm_broken ? rm->rm_broken_why : "", rm->rm_dirty ? ", changes not committed yet" : "");
+		    (unsigned long long)rm->rm_w.ndirty);
+		if (rm->rm_broken) {
+			used += (size_t)snprintf(buf + used, 8192 - used, ", BROKEN (%d) at %s: %s", rm->rm_broken_error,
+			    rm->rm_broken_why, rm->rm_w.why != NULL ? rm->rm_w.why : "?");
+		}
+		if (rm->rm_dirty) {
+			used += (size_t)snprintf(buf + used, 8192 - used, ", changes not committed yet");
+		}
+		apfs_w_fq_stats(&rm->rm_w, fq);
 		used += (size_t)snprintf(buf + used, 8192 - used,
-		    "  us/count: device reads %llu/%llu, writes %llu/%llu, flushes %llu/%llu; make %llu/%llu, vnode_create %llu/%llu, "
+		    "; free queues main %llu/%llu ip %llu/%llu chunks %llu cibs %llu\n",
+		    (unsigned long long)fq[0], (unsigned long long)fq[1], (unsigned long long)fq[2],
+		    (unsigned long long)fq[3], (unsigned long long)fq[4], (unsigned long long)fq[5]);
+		used += (size_t)snprintf(buf + used, 8192 - used,
+		    " us/count: device reads %llu/%llu, writes %llu/%llu, flushes %llu/%llu; make %llu/%llu, vnode_create %llu/%llu, "
 		    "remove %llu/%llu, purge %llu, blockmap %llu/%llu, a write's metadata %llu/%llu, cluster_write %llu, "
 		    "push at close %llu/%llu, the lock waited %llu/%llu (shared %llu/%llu), strategy %llu/%llu\n",
 		    rm->rm_t_dread, rm->rm_n_dread, rm->rm_t_dwrite, rm->rm_n_dwrite, rm->rm_t_flush, rm->rm_n_flush, rm->rm_t_make,

@@ -22,6 +22,9 @@ int apfs_rw_sync(mount_t mp, int waitfor, vfs_context_t ctx);
 /* Every read-write volume's transaction committed, its files' pages first (the run is ending: loader_return) */
 void apfs_rw_sync_all(void);
 
+/* The VQ_* low-space flags of the data volume (the writable space the read-only root shares with it) */
+uint32_t apfs_rw_space_flags(void);
+
 extern const struct vnodeopv_desc apfs_rw_vnodeop_opv_desc;
 
 #endif /* _MISCFS_APFS_APFS_RW_H_ */

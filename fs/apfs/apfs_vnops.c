@@ -9,6 +9,7 @@
 #include <libkern/OSAtomic.h>
 #include <libkern/libkern.h>
 #include <miscfs/apfs/apfs.h>
+#include <miscfs/apfs/apfs_rw.h>
 #include <sys/attr.h>
 #include <sys/dirent.h>
 #include <sys/errno.h>
@@ -1199,13 +1200,21 @@ apfs_vnop_reclaim(struct vnop_reclaim_args *ap)
 }
 
 /*
- * No ioctl or fsctl means anything here.  ENOTTY is what callers take for "this filesystem
- * does not have that"; the default, ENOTSUP, is not -- the Darwin dyld, probing the root
- * volume for APFS features, gives up on it.
+ * The one fsctl the read-only volume answers: the APFS volume-space query ('h' 24) CacheDelete's
+ * lowSpaceVolumes() asks every local volume, the root "/" among them.  The root volume's writable space is the
+ * data volume on the same device (apfs_rw.c), so its low-space flags come from there.  Everything else is ENOTTY:
+ * that is what callers take for "this filesystem does not have that"; the default, ENOTSUP, is not -- the Darwin
+ * dyld, probing the root volume for APFS features, gives up on it.
  */
+#define APFSIOC_VOLUME_FLAGS _IOR('h', 24, uint32_t)
+
 static int
-apfs_vnop_ioctl(__unused struct vnop_ioctl_args *ap)
+apfs_vnop_ioctl(struct vnop_ioctl_args *ap)
 {
+	if (ap->a_command == APFSIOC_VOLUME_FLAGS) {
+		*(uint32_t *)(void *)ap->a_data = apfs_rw_space_flags();
+		return 0;
+	}
 	return ENOTTY;
 }
 
