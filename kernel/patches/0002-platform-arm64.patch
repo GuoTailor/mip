@@ -250,6 +250,16 @@ diff --git a/osfmk/arm/arm_init.c b/osfmk/arm/arm_init.c
  	pmap_clear_user_ttb();
  	flush_mmu_tlb();
  #endif
+@@ -874,5 +973,9 @@ arm_init_idle_cpu(
+ 
+ 	fiq_context_init(FALSE);
+ 
++#if defined(GENERIC_PSCI_SMP)
++	psci_smp_idle_resume();
++#endif
++
+ 	cpu_idle_exit(TRUE);
+ }
 diff --git a/osfmk/arm/commpage/commpage.c b/osfmk/arm/commpage/commpage.c
 --- a/osfmk/arm/commpage/commpage.c
 +++ b/osfmk/arm/commpage/commpage.c
@@ -426,7 +436,29 @@ diff --git a/osfmk/arm/pmap/pmap.h b/osfmk/arm/pmap/pmap.h
 diff --git a/osfmk/arm/rtclock.c b/osfmk/arm/rtclock.c
 --- a/osfmk/arm/rtclock.c
 +++ b/osfmk/arm/rtclock.c
-@@ -468,7 +468,12 @@ absolutetime_to_microtime(uint64_t       abstime,
+@@ -54,6 +54,10 @@
+ #include <arm/cpu_data_internal.h>
+ #if __arm64__
+ #include <arm64/proc_reg.h>
++#if defined(__arm64__)
++#include <pexpert/arm64/board_config.h>
++#include <arm64/psci_smp.h>
++#endif
+ #else
+ #error Unsupported arch
+ #endif
+@@ -456,6 +460,10 @@ ClearIdlePop(
+ 	if (!(wfi && ml_get_timer_pending())) {
+ 		setPop(cdp->rtcPop);
+ 	}
++#if defined(GENERIC_PSCI_SMP)
++	/* (psci_smp.c: on the keeper processor, a sleeping core's deadline may be sooner than its own) */
++	psci_smp_idle_keeper_tick();
++#endif
+ }
+ 
+ void
+@@ -468,7 +476,12 @@ absolutetime_to_microtime(uint64_t       abstime,
  	*secs = t64 = abstime / rtclock_sec_divisor;
  	abstime -= (t64 * rtclock_sec_divisor);
  
@@ -455,7 +487,17 @@ diff --git a/osfmk/arm64/corecrypto/arm64_isa_compatibility.h b/osfmk/arm64/core
 diff --git a/osfmk/arm64/cpu.c b/osfmk/arm64/cpu.c
 --- a/osfmk/arm64/cpu.c
 +++ b/osfmk/arm64/cpu.c
-@@ -586,7 +586,12 @@ cpu_idle(void)
+@@ -75,6 +75,9 @@
+ 
+ extern boolean_t        idle_enable;
+ extern uint64_t         wake_abstime;
++#if defined(GENERIC_PSCI_SMP)
++extern void             psci_smp_cpu_idle(void);
++#endif
+ 
+ #if WITH_CLASSIC_S2R
+ void sleep_token_buffer_init(void);
+@@ -586,7 +589,12 @@ cpu_idle(void)
  #endif /* CONFIG_CPU_COUNTERS */
  
  	if (wfi) {
@@ -469,6 +511,15 @@ diff --git a/osfmk/arm64/cpu.c b/osfmk/arm64/cpu.c
  		platform_cache_idle_enter();
  #endif
  
+@@ -610,6 +618,8 @@ cpu_idle(void)
+ 		__builtin_arm_dsb(DSB_SY);
+ #if HAS_RETENTION_STATE
+ 		arm64_retention_wfi();
++#elif defined(GENERIC_PSCI_SMP)
++		psci_smp_cpu_idle();
+ #else
+ 		__builtin_arm_wfi();
+ #endif
 diff --git a/osfmk/arm64/kpc.c b/osfmk/arm64/kpc.c
 --- a/osfmk/arm64/kpc.c
 +++ b/osfmk/arm64/kpc.c
@@ -2394,7 +2445,6 @@ diff --git a/pexpert/pexpert/arm64/boot.h b/pexpert/pexpert/arm64/boot.h
  
  /*
 diff --git a/osfmk/arm/cpu_common.c b/osfmk/arm/cpu_common.c
-index eadffaf..e52232a 100644
 --- a/osfmk/arm/cpu_common.c
 +++ b/osfmk/arm/cpu_common.c
 @@ -850,7 +850,19 @@ slot_type(int slot_num)

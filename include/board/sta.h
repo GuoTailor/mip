@@ -93,6 +93,8 @@ struct hakios_sta_ops {
 	/* while a network is joined, every few seconds: how it is heard now, asked of the radio (it may sleep); true: the
 	 * signal or the rate changed since it was last asked. NULL: the radio cannot tell. */
 	bool (*quality)(void);
+	/* station power save (the firmware sleeps between beacons while the network is idle): on or off; NULL: none */
+	int (*powersave)(bool on);
 	/* a dwell window on the radio for AWDL: listen (and send) across the social channels; takes as long as the
 	 * station thread stays on it, and returns when it yields or the services go away */
 	int (*awdl_listen)(unsigned frequency);
@@ -129,6 +131,8 @@ int      hakios_sta_ask_join_standing(const struct hakios_sta_join *what);
  */
 bool     hakios_sta_join_by_darwin(void);
 int      hakios_sta_ask_leave(void);
+int      hakios_sta_ask_powersave(bool on);                            /* station power save, on (the default) or off */
+bool     hakios_sta_powersave(void);
 bool     hakios_sta_busy(void);                                        /* something asked for is not over yet */
 bool     hakios_sta_powered(void);
 /* the `index`th access point the last scan heard: true, or false when there are not that many */

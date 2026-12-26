@@ -2671,22 +2671,49 @@ apfs_rw_sync(mount_t mp, __unused int waitfor, __unused vfs_context_t ctx)
 void
 apfs_rw_sync_all(void)
 {
-	for (;;) {
-		struct apfs_rwmount *rm;
-		bool any = false;
+	/*
+	 * Commit what each read-write mount has open, at most two passes: while the
+	 * system is still running its writers keep making the transaction dirty, so
+	 * a loop until nothing is dirty does not end (a stop then hit loader_return's
+	 * 50 s failsafe and reset the phone with nothing committed). A pass commits
+	 * one transaction per mount; a second catches what was written while the
+	 * first was going out, and what is newer still is left as a crash would.
+	 */
+	for (int pass = 0; pass < 2; pass++) {
+		struct apfs_rwmount *done[16];
+		unsigned ndone = 0;
+		int commits = 0;
 
-		lck_mtx_lock(&apfs_rw_list_lock);
-		for (rm = apfs_rw_mounts; rm != NULL; rm = rm->rm_next) {
-			if (rm->rm_dirty && !rm->rm_broken) {
-				any = true;
+		for (;;) {
+			struct apfs_rwmount *rm;
+			bool any = false;
+
+			lck_mtx_lock(&apfs_rw_list_lock);
+			for (rm = apfs_rw_mounts; rm != NULL; rm = rm->rm_next) {
+				bool seen = false;
+
+				for (unsigned i = 0; i < ndone; i++) {
+					if (done[i] == rm) {
+						seen = true;
+						break;
+					}
+				}
+				if (!seen && rm->rm_dirty && !rm->rm_broken) {
+					any = true;
+					break;
+				}
+			}
+			lck_mtx_unlock(&apfs_rw_list_lock);
+			if (!any || ndone >= sizeof(done) / sizeof(done[0])) {
 				break;
 			}
+			done[ndone++] = rm;
+			commits++;
+			if (rw_commit(rm, true) != 0) {
+				return;
+			}
 		}
-		lck_mtx_unlock(&apfs_rw_list_lock);
-		if (!any) {
-			return;
-		}
-		if (rw_commit(rm, true) != 0) {
+		if (commits == 0) {
 			return;
 		}
 	}

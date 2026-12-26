@@ -1236,3 +1236,162 @@ remaining AWDL timing work is not part of this result.
   above, `bootmenu-gov8.img` (mkboot3.py base), `8cfinal.log`, `8c-adsp-120.log`,
   `live-final-gov/` (logs + screenshots), `run8quiet.py`/`polltest.py` (now default to
   `bootmenu-final.img`), `gov16.auto`, `mkgov.py`/`mkboot3.py` and older round evidence.
+
+
+## 2026-12-26: auto-lock, PSCI C4 idle, Adreno IFPC, STA power save, orderly return
+
+### Auto-lock (fixed)
+- Root causes: (1) `userland/userland/mkjobs.py` denied CommCenter; SpringBoard's
+  `SBTelephonyManager` got no `com.apple.commcenter.coretelephony.xpc` answer and called
+  `resetIdleTimerForReason:@"TelephonyManager:UpdateSB"` every second, resetting the 60 s
+  auto-lock timer. Removed CommCenter from both DENY lists: launchd selects
+  `com.apple.CommCenter-noncellular` (no baseband node); CommCenter runs (pid 63 in run
+  logs) and the telephony reset stops.
+  (2) `components/brightness/inject_backlight.c` still added 24 h to
+  `-[SBBacklightIdleTimer _effectiveTimeoutForBaseTimeout:]`; removed. The stale comments
+  saying the panel cannot dim were wrong.
+  (3) On iOS 26 there is no `BLSHOSDisplayInterface` class (`objc_getClass` nil, class name
+  absent from the dyld cache); the old hook logged "no BLSHOSDisplayInterface display mode
+  methods; backlight left alone", so the panel never followed Off/Dim modes and stayed at
+  level 600 while SpringBoard stopped rendering. Runtime ObjC class scan found the iOS 26
+  path: `BLSHBacklightOSInterfaceProvider -transitionToDisplayMode:withDuration:`
+  (`v@:qd`, modes named by `NSStringFromBLSBacklightDisplayMode`: 0 Off, 3 AlwaysOnLive,
+  4 Live). The dylib now hooks that provider method on iOS 26 (old
+  `BLSHOSDisplayInterface` hook kept for iOS 27): `Off` sets `hw.backlight.power=0` after
+  the 0.185 s ramp (stale ramp cancelled by the same transition counter as before), `Live`/
+  `AlwaysOnLive` sets 1 at once; provider completions arrive normally, SpringBoard does not
+  restart.
+- Full system image rebuilt with the new `jobs26` (CommCenter-noncellular/CommCenter/
+  MobileHelper/RootHelper plists and launchd job cache) and all fonts/metallibs:
+  `/Users/mac/hakios-port/ios26/system-flash-lock.apfs` 8,159,838,208 B, md5
+  `32d01d202934ed912457dc48802d5c83`; pushed via adb (MSYS_NO_PATHCONV=1) and dd to UFS
+  `sda35` LBA 55552768 (seek 217003 MiB); phone-side md5 and readback md5 identical.
+- Evidence `tmp-bt/live-final/final-lock.log` (`before-off.png`, `off.png`, `wake.png`):
+  `hakios: SpringBoard: BLSHBacklightOSInterfaceProvider display mode changes follow the
+  panel`; `rwtouch: sysctl hw.backlight.power = 1` -> 0 after 90 s idle (provider mode 0
+  Off, ramp over) -> 1 after `button lock`; CommCenter running; health
+  refused/system_app_restart/gpu_closed/gpu_client_refused = 0, crash 6 = baseline gpsd x4
+  + KaleidoscopePost x2; no `hakios: crash SpringBoard`.
+- Note: an intermediate debug scan scheduled on SpringBoard's main queue crashed
+  SpringBoard (`NSInternalInconsistencyException: returning nil screen from mainScreen is
+  not allowed!`); removed in the final dylib (hook installed directly in the constructor,
+  all classes already loaded). Debug build logs are not kept.
+
+### Orderly return hang at stop (`apfs_rw_sync_all`) (fixed)
+- Long-running stops hung: `oem stop` returned OKAY, loader stayed "running" 48 s, USB went
+  away at 50 s and the phone rebooted to Android. Live log snapshots (`oem log` during stop,
+  backed by a temporary loader_log breadcrumb kernel) showed the stop banner followed by
+  ~48 s of normal thermal/wifi lines and no `var_store: the run is ending` line: inside
+  `hakios_var_save_on_return()` -> `apfs_rw_sync_all()`. `apfs_rw_sync_all()` looped until
+  `rm_dirty == false`, but iOS keeps writing while the commit runs, so it re-scanned all
+  ~200 k vnodes of the APFS mount repeatedly; `loader_stop_poll` has a 50 s failsafe that
+  calls `psci_system_reset()`, resetting the phone before the stop could finish.
+- Fix `fs/apfs/apfs_rw.c` (`apfs_rw_sync_all`): at most two passes, each committing one
+  transaction per dirty read-write mount (mount pointers remembered in a small array);
+  never loops forever under live writers. Stop now completes in a few seconds; early stop
+  and after-screen-off stop both clean.
+- Evidence: final run `oem stop` returned cleanly (`stopped; log saved`, device back at
+  `xnuloader`); 8-core return clean below. Debug trace kernel/payloads and trace logs were
+  removed.
+
+### PSCI C4 per-core deep idle (`psci_idle`)
+- `arch/arm64/kernel/psci_smp.c`, `psci_smp.h`, `gic_v3_irq.c`, `drivers/board/cpufreq.c`
+  (+ patch `kernel/patches/0002-platform-arm64.patch`: `osfmk/arm64/cpu.c` WFI path,
+  `osfmk/arm/arm_init.c` idle resume hook, `osfmk/arm/rtclock.c` ClearIdlePop hook).
+- Design: boot CPU is the keeper (never enters PSCI powerdown; keeps CNTV, moves its
+  decrementer to the earliest sleeper deadline via `psci_smp_idle_keeper_tick()` from the
+  vtimer/SGI GIC branches and ClearIdlePop, wakes sleeping cores with SGI at their
+  deadlines). Secondary cores enter PSCI `CPU_SUSPEND` with SM8350 rail-pc state
+  `0x40000004` (powerdown + local-timer-stop, min residency 3934 us silver / 4488 us gold
+  by `(cpu_phys_id >> 8) >= 4`) only when the next deadline is far enough away; resume
+  goes through `LowResetVectorBase` -> reset vector -> `arm_init_idle_cpu` ->
+  `psci_smp_idle_resume()`. GICv3 per-CPU suspend/resume: EOI active IAR, IGRPEN1=0,
+  `GICR_WAKER.ProcessorSleep=1` wait `ChildrenAsleep`; on resume SRE, clear ProcessorSleep
+  wait `ChildrenAsleep=0`, re-write group/priority/enables (vtimer/SGI/STOP), ICC_AP1R0=0,
+  PMR=0xff, BPR1=0, IGRPEN1=1; pending/active bits are not cleared. PSCI status errors
+  disable depth to WFI and log.
+- Boot args: `psci_idle=0|1` (0 WFI default, 1 per-core power collapse), optional
+  `psci_state=<hex>` (default `0x40000004`). Sysctls under `kern.hakios`:
+  `cpu_idle_depth` (RW 0/1), `cpu_idle` (RD text report; rwtouch reads only 4-byte
+  integer sysctls, so >4-byte strings fail), `cpu_idle_print` (write 1 -> loader log
+  lines `cpu_idle: depth=... state=... asleep=...` and per-CPU `cpuN phys=... count=...
+  ticks=... err=... last=...`).
+- 7-core evidence (`live-final/final-lock.log` and earlier `p23g`): `hakios: psci: idle
+  version 1.1 cpu_suspend=0x3 state=0x40000004 psci_idle=1`; cpu0 (phys 0x700) keeper
+  count=0; cpu1..6 phys 0x600..0x100 counts 9,354..35,730, err=0, last=0, asleep mask
+  0x70/0x78, ticks growing every sample; health PASS; `oem stop` clean.
+- 8-core evidence (`live-8core/run8final.log`, `run8-final.bin`, quiet host,
+  `loader_return_after=150`): returned clean 558,707 B; `depth=1 possible=1
+  state=0x40000004 asleep=0xf0`; cpu0 phys 0 keeper count=0; cpu1..7 phys 0x100..0x700
+  deep-idle counts 635..394,877 (cpu4 the busiest), err=0, last=0; IFPC active; ADSP clean
+  shutdown; baseline gpsd crashes only.
+- Earlier "intermittent reset" during p23b/p23d/p23e was not PSCI: the loader does not
+  support a second `oem run` in the same session without rebooting (baseline payload also
+  fails); every test now boots fresh through Android -> LK -> `bootmenu-final.img`.
+
+### Adreno IFPC (inter-frame power collapse)
+- `drivers/board/adreno.c`: GMU power config writes `GMU_PWR_COL_INTER_FRAME_CTRL
+  0x9c40400` + hysteresis `0x000a1680` to IFPC/SPTPRAC hysteresis and enables masks
+  `0x3`/`0x5` -> final ctrl `0x9c40407` (boot-arg `adreno_ifpc=0` restores old behavior,
+  default on). CP power-up register list at GPU address `0x01300000` (SMMU core space,
+  same page as ring): `struct cpu_gpu_lock` (flag_ucode, flag_kmd, turn, uint16
+  list_length=146, uint16 list_offset=72) + 73 (register,value) pairs: IFPC 36
+  (CP_CHICKEN_DBG 0x841, CP_DBG_ECO_CNTL 0x843, CP_PROTECT_CNTL 0x84f, CP_PROTECT_REG
+  0x850..0x86f, CP_AHB_CNTL 0x98d), IFPC+preemption 28 (address modes, UCHE ranges/filter/
+  ways/mode, RB/TPL1/SP NC, PC_DBG_ECO_CNTL, RB context-switch GMEM), a660 7 (CP_PROTECT_
+  REG+47 0x87f, TPL1 bicubic weights 0xb608..0xb60c, UCHE_CMDQ_CONFIG 0xe3c), dynamic 2
+  (RBBM_GBIF_CLIENT_QOS_CNTL 0x11 read back, RBBM_PERFCTR_CNTL 0x500=1). CP_ME_INIT grows
+  to 11 params (mask 0x16f, 3 contexts, 0x20000000, zeros, mode 2, power-up list address
+  0x01300000, zeros) when IFPC is on; old 8-param init when off.
+- GMU OOB: at boot the kernel held GMU_CORE_REQUEST (HOST2GMU_INTR_SET bit30) from step 17
+  onward, which prevented IFPC. After GPU bring-up / `hakios_adreno_gov_start()` the
+  request is released (`adreno: GPU OOB released for IFPC inter-frame GX collapse`).
+  `gx_on()` takes OOB (write bit30, poll GMU2HOST_INTR_INFO bit31, clear via INTR_CLR
+  bit31) and `gx_done()` releases it (HOST2GMU_INTR_SET bit31) around every host
+  submission/runtime register access (`hakios_gpu_submit`, `hakios_gpu_ib`,
+  `hakios_gpu_report`, `gpu_block_stop`, `hakios_gpu_recover`).
+- Evidence `live-final/final-lock.log`: `adreno: 15: IFPC on: ... (ctrl 0x9c40407)`,
+  `adreno: 20: CP power-up list at 0x1300000: 73 pairs (...), offset 72`, `adreno: GPU OOB
+  released ...`; GPU renders frames, speed changes accumulate, health gpu_closed /
+  gpu_client_refused = 0. Fallback run with `adreno_ifpc=0` (`live-ifpcoff/ifpcoff.log`):
+  `pwr_col_inter_frame_ctrl 0x9c40400` only, no IFPC list/OOB lines, GPU 315 MHz, 66
+  changes, PSCI idle counters active, health PASS.
+
+### Wi-Fi station power save (STA PS)
+- `include/board/sta.h`, `drivers/board/sta.c`: new async `powersave(bool)` op, default
+  `sta_powersave=true`, `hakios_sta_ask_powersave(bool)` / `hakios_sta_powersave()`
+  (ENXIO before the radio is up, same as power/scan), dispatched on the STA thread.
+  `drivers/board/apple80211.c`: get/set case 5 POWERSAVE reads/requests the setting.
+  `kernel/lx/src/lx_80211.c` rebuilt into `ath11k.o`: `power_save` default true;
+  `station_power_save()` sets `vif->cfg.ps` and calls `bss_info_changed(BSS_CHANGED_PS)`
+  (ath11k `ath11k_mac_op_bss_info_changed` -> `ath11k_mac_vif_setup_ps` ->
+  `WMI_STA_PS_MODE_ENABLED` + inactivity) on join; leave disables; boundary ops exposes
+  `powersave` and logs `lx: station power save ...`.
+- Evidence `live-final/final-lock.log`: `lx: THE NETWORK IS JOINED: frames can pass (station
+  power save asked of the firmware)`, `apple80211: wifid gets 5 (POWERSAVE), value 1`,
+  group ARP frames still received while associated; no ath11k PS warning. iOS did not
+  exercise the set-5 path during these runs; the setter path is wired to the same STA op
+  but not end-to-end tested on device (open item).
+
+### Final artifacts (tmp-bt)
+- `bootmenu-final.img` md5 `49b71d34a37475c3669f4cf13a359f39` (unchanged); `loader.efi`
+  md5 `41bf1530c6f5be78c9df4484d3df50d9` (unchanged).
+- `kernel-p24.bin` md5 `34fab204921ac290f2c97230a02e0119` (22,239,248 B; PSCI C4, IFPC,
+  APFS sync fix, 8-core capable).
+- `root26-final-auto.apfs` md5 `c3dabf524971cbdf3b4bbe0aa2af2ef6` (27,267,072 B,
+  rc.jobs.auto, iOS 26 backlight hook, CommCenter-independent root); `root26-final-unlock.apfs`
+  md5 `c9d50c9c2c62e8217b488f50af3c4685` (rc.jobs.unlock).
+- `run-final-auto.bin` md5 `5b4e1a41f9b5bf37997bd27df6330581` (7-core interactive,
+  psci_idle=1); `run-final-unlock.bin` md5 `e2d418bc98377fd835da96ec67d2bbdb`;
+  `run8-final.bin` md5 `76b6dab927bd56864943b80c8a266645` (8-core return-150 s,
+  psci_idle=1).
+- `system-flash-lock.apfs` deployed to phone sda35; Mac copy at
+  `/Users/mac/hakios-port/ios26/system-flash-lock.apfs` md5
+  `32d01d202934ed912457dc48802d5c83`; previous baseline `tmp-bt/run-gov-adsp.bin`,
+  `run8-adsp-120.bin`, `kernel-adsp3.bin`, `root26-adsp2.apfs`, `root26-auto-adsp.apfs`
+  kept; `live-final/`, `live-ifpcoff/`, `live-8core/run8final.log` kept as evidence.
+- Cleanup this batch: Windows tmp-bt removed 78 items, 8,958 MiB (deployed system image
+  copy 7.6 GiB, trace/scan kernels+roots+payloads, debug live dirs/logs, i64 analysis
+  outputs); Mac removed ~28.5 GB (image-tree 15 GB, image-tree-prune 1.4 GB, superseded
+  system-flash.apfs / system-flash-wifip2pd.apfs 15.2 GiB, temp roots/backups/scripts/logs
+  and /tmp analysis extracts). Kept final artifacts/baselines and evidence logs.

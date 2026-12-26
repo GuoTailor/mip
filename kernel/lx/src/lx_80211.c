@@ -1598,6 +1598,17 @@ bss_changed(struct lx_radio *radio, u64 what)
 }
 
 /* Everything a join has made, undone in mac80211's order; as far as it got. */
+static bool power_save = true;
+
+static void
+station_power_save(struct lx_radio *radio, bool on)
+{
+	if (radio->vif != NULL && radio->vif->cfg.ps != on) {
+		radio->vif->cfg.ps = on;
+		bss_changed(radio, BSS_CHANGED_PS);
+	}
+}
+
 static void
 station_leave(struct lx_radio *radio)
 {
@@ -1635,6 +1646,7 @@ station_leave(struct lx_radio *radio)
 	for (; radio->sta != NULL && state > IEEE80211_STA_NOTEXIST; state--) {
 		station_state(radio, state, state - 1);
 	}
+	station_power_save(radio, false);
 	if (vif != NULL && vif->cfg.assoc) {
 		vif->cfg.assoc = false;
 		vif->cfg.aid = 0;
@@ -2023,10 +2035,10 @@ station_join(struct lx_radio *radio, const struct hakios_sta_join *what)
 	 * The firmware's station power save (ath11k_mac_vif_setup_ps): with the interface joined and idle, the radio
 	 * sleeps between the access point's beacons instead of receiving all the time. Without it the WCN6855 stays
 	 * awake and draws ~0.3 A on a still screen; with it the firmware wakes for beacons' TIM, our frames and the
-	 * group-addressed frames it buffers (the inactivity time is the beacon interval).
+	 * group-addressed frames it buffers (the inactivity time is the beacon interval). On by default;
+	 * Apple80211's POWERSAVE request can turn it off and on again (boundary_powersave).
 	 */
-	vif->cfg.ps = true;
-	bss_changed(radio, BSS_CHANGED_PS);
+	station_power_save(radio, power_save);
 	lx_tell("lx: THE NETWORK IS JOINED: frames can pass (station power save asked of the firmware)\n");
 	return (0);
 out:
@@ -2380,6 +2392,22 @@ boundary_awdl_listen(unsigned frequency)
 	return (lx_awdl_listen(frequency));
 }
 
+static int
+boundary_powersave(bool on)
+{
+	struct lx_radio *radio = the_radio;
+
+	if (radio == NULL || radio->vif == NULL) {
+		return (ENXIO);
+	}
+	power_save = on;
+	if (radio->joined) {
+		station_power_save(radio, on);
+	}
+	lx_tell("lx: station power save %s\n", on ? "asked of the firmware" : "off");
+	return (0);
+}
+
 static struct hakios_sta_ops boundary = {
 	.power = boundary_power,
 	.scan = boundary_scan,
@@ -2389,6 +2417,7 @@ static struct hakios_sta_ops boundary = {
 	.state = boundary_state,
 	.channels = boundary_channels,
 	.quality = boundary_quality,
+	.powersave = boundary_powersave,
 	.awdl_listen = boundary_awdl_listen,
 };
 

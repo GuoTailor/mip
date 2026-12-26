@@ -21,6 +21,9 @@
 #include <mach/mach_types.h>
 #include <machine/machine_routines.h>
 #include <pexpert/pexpert.h>
+#if defined(__arm64__)
+#include <pexpert/arm64/board_config.h>
+#endif
 #include <sys/board/input.h>
 #include <sys/sysctl.h>
 #include <sys/systm.h>
@@ -493,6 +496,82 @@ SYSCTL_UINT(_kern_hakios, OID_AUTO, gov_hint_pct, CTLFLAG_RW | CTLFLAG_LOCKED, &
     "the governed groups' floor while touching, in % of their top speed");
 SYSCTL_UINT(_kern_hakios, OID_AUTO, gov_frame_pct, CTLFLAG_RW | CTLFLAG_LOCKED, &gov_frame_pct, 0,
     "the governed groups' floor for a frame shown, in % of their top speed");
+#if defined(GENERIC_PSCI_SMP)
+/*
+ * The idle processors' depth (osfmk/arm64/psci_smp.c): 0 WFI; 1 also the firmware's per-core power
+ * collapse (PSCI CPU_SUSPEND, SM8350 rail-pc 0x40000004, woken through the reset vector). Boot-arg
+ * psci_idle=1 sets it at boot; the counters say how often each state was entered.
+ */
+extern int psci_smp_idle_depth(void);
+extern int psci_smp_set_idle(int depth);
+extern int psci_smp_idle_report(char *buf, size_t size);
+
+static int
+sysctl_cpu_idle_depth SYSCTL_HANDLER_ARGS
+{
+	int value = psci_smp_idle_depth(), error;
+
+#pragma unused(oidp, arg1, arg2)
+	error = sysctl_handle_int(oidp, &value, 0, req);
+	if (error != 0 || req->newptr == USER_ADDR_NULL) {
+		return error;
+	}
+	return psci_smp_set_idle(value) == KERN_SUCCESS ? 0 : EINVAL;
+}
+
+static char cpu_idle_text[4096];
+
+static int
+sysctl_cpu_idle SYSCTL_HANDLER_ARGS
+{
+	int n;
+
+#pragma unused(oidp, arg1, arg2)
+	bzero(cpu_idle_text, sizeof(cpu_idle_text));
+	n = psci_smp_idle_report(cpu_idle_text, sizeof(cpu_idle_text));
+	if (n < 0 || (size_t)n >= sizeof(cpu_idle_text)) {
+		n = (int)strlen(cpu_idle_text);
+	}
+	return SYSCTL_OUT(req, cpu_idle_text, (size_t)n + 1);
+}
+
+/* 1: the report to the kernel log (rwtouch reads sysctls of at most four bytes, so a string is not for it) */
+static int
+sysctl_cpu_idle_print SYSCTL_HANDLER_ARGS
+{
+	int value = 0, n, error;
+
+#pragma unused(oidp, arg1, arg2)
+	error = sysctl_handle_int(oidp, &value, 0, req);
+	if (error != 0 || req->newptr == USER_ADDR_NULL || value == 0) {
+		return error;
+	}
+	bzero(cpu_idle_text, sizeof(cpu_idle_text));
+	n = psci_smp_idle_report(cpu_idle_text, sizeof(cpu_idle_text));
+	if (n <= 0) {
+		tell("cpu_idle: (error)\n");
+		return 0;
+	}
+	for (int at = 0; at < n && cpu_idle_text[at] != 0;) {
+		int end = at;
+
+		while (end < n && cpu_idle_text[end] != 0 && cpu_idle_text[end] != '\n') {
+			end++;
+		}
+		cpu_idle_text[end] = 0;
+		tell("cpu_idle: %s\n", cpu_idle_text + at);
+		at = end + 1;
+	}
+	return 0;
+}
+
+SYSCTL_PROC(_kern_hakios, OID_AUTO, cpu_idle_depth, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
+    sysctl_cpu_idle_depth, "I", "idle processors: 0 WFI, 1 also PSCI core power collapse (C4)");
+SYSCTL_PROC(_kern_hakios, OID_AUTO, cpu_idle, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
+    sysctl_cpu_idle, "A", "idle processors: the state in use and each processor's entries, ticks and failures");
+SYSCTL_PROC(_kern_hakios, OID_AUTO, cpu_idle_print, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
+    sysctl_cpu_idle_print, "I", "write 1: the idle processors' report to the kernel log");
+#endif /* defined(GENERIC_PSCI_SMP) */
 static uint64_t gov_hint_at, gov_hint_span;     /* the last touch hint, and GOV_HINT_MS in absolute time */
 static uint64_t gov_frame_at, gov_frame_span;   /* the last frame hint, and GOV_FRAME_MS in absolute time */
 static uint64_t gov_frame_last, gov_frame_gap;  /* the previous frame's time, and GOV_FRAME_GAP_MS in absolute time */

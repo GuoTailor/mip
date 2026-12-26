@@ -87,6 +87,10 @@ import sys
 # Stubbing the first driver is the kind of work HakiosBattery already is, but the second is an Apple
 # baseband on PCIe, and this phone's modem is on the SoC and speaks QMI to a Qualcomm subsystem -- so what
 # is behind the driver is missing too, not just the driver.
+# (Update: CommCenter is let through again. launchd picks com.apple.CommCenter-noncellular on a device
+# with no baseband node; with com.apple.commcenter.coretelephony.xpc answered, SpringBoard's
+# SBTelephonyManager stops resetting the idle timer every second (TelephonyManager:UpdateSB), so the
+# screen dims and auto-locks on its own. The crash loop above was with an older kernel/tree.)
 # cloudd and appstored are IN, and getting there was the most instructive thing in this file.
 # They looked like daemons that cost the home screen: with them the boot reached 76-78 processes against
 # 119 and not one widget or poster started, and on the phone it was worse still -- 42 processes against
@@ -215,7 +219,7 @@ import sys
 # for ever, see «Sileo» in README.md.)
 # (mediaserverd is not among them, for all that there is neither sound nor a camera:
 # it is where VideoToolbox decodes for every other process, a HEIC picture included; see src/inject_media.c.)
-DENY = ('watchdog', 'CommCenter', 'wifi', 'WiFi', 'bluetooth', 'BTServer', 'locationd', 'softwareupdate',
+DENY = ('watchdog', 'wifi', 'WiFi', 'bluetooth', 'BTServer', 'locationd', 'softwareupdate',
         'datamigrator', 'backupd', 'thermalmonitord', 'keybagd', 'nfcd', 'biometrickitd', 'pearld',
         'obliterat', 'storage_mounter', 'com.apple.fud', 'sepd', 'seputil', 'camerad', 'cameraispd', 'ReportCrash',
         'osanalytics', 'lockdown', 'audio', 'jetsamproperties',
@@ -238,7 +242,7 @@ if DARWIN_VERSION and int(DARWIN_VERSION.group(1)) >= 26:
     # (bluetoothd is allowed: with it denied, audiomxd looked up com.apple.bluetooth.xpc and
     # com.apple.BTAudioHALPlugin.xpc some 16000 times a second, all session long, and the home screen crawled;
     # syncdefaultsd and osanalyticshelper out again: 32 and 39 crashes in four minutes)
-    DENY = ('watchdog', 'CommCenter', 'wifi', 'WiFi', 'BTServer', 'softwareupdate', 'backupd',
+    DENY = ('watchdog', 'wifi', 'WiFi', 'BTServer', 'softwareupdate', 'backupd',
             'nfcd', 'biometrickitd', 'pearld', 'obliterat', 'storage_mounter', 'com.apple.fud', 'sepd', 'seputil',
             # (the cameras' hardware daemons; iOS 27's cameracaptured -- the capture stack and the flashlight's
             # server, mediaserverd's part on 16.5 -- is let through: ios/userland/inject_capture.c)

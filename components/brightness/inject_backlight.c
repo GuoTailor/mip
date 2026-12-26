@@ -1,25 +1,26 @@
 /*
  * libhakios-backlight.dylib: inside SpringBoard, a display that says it has changed mode.
  *
- * BacklightServicesHost asks CoreBrightness to take the panel to a display mode (on, dimmed, off:
- * -[BLSHOSDisplayInterface transitionToDisplayMode:withDuration:didChangeAlwaysOnBrightnessCurve:])
- * and waits for -[BLSHOSDisplayInterface didCompleteTransitionToDisplayMode:withError:]. That answer
- * comes from the display driver through CoreBrightness, and this phone's panel has no such driver:
- * the panel is on all the time and nothing ever answers. Darwin 27's backlight watchdog then aborts
- * SpringBoard ("BLS CB_DM watchdog: OSDI:...:LCD transitionToDisplayMode:ActiveOn withDuration:0.167400s"),
- * over and over, and the screen stays black.
+ * BacklightServicesHost takes the display through its modes (on, dimmed, off). On iOS 27 that is
+ * -[BLSHOSDisplayInterface transitionToDisplayMode:withDuration:didChangeAlwaysOnBrightnessCurve:],
+ * whose answer -[BLSHOSDisplayInterface didCompleteTransitionToDisplayMode:withError:] comes from
+ * the display driver through CoreBrightness, which this panel has not; Darwin 27's backlight watchdog
+ * then aborts SpringBoard ("BLS CB_DM watchdog: OSDI:...:LCD transitionToDisplayMode:ActiveOn
+ * withDuration:0.167400s"), over and over, and the screen stays black. Here the request still goes
+ * where it went, and once its ramp is over the interface is told it is done on SpringBoard's main
+ * queue, as the driver would. A transition that a newer one replaces before its ramp is over is told
+ * done as the newer one begins: each is told in the order it was asked for, and the mode Darwin hears
+ * completed last is the one it asked for last (a short "on" after a long "off" would otherwise be
+ * completed first, and the stale "off" after it).
  *
- * Here the request still goes where it went, and once its ramp is over the interface is told it is
- * done on SpringBoard's main queue, as the driver would. A transition that a newer one replaces before
- * its ramp is over is told done as the newer one begins: each is told in the order it was asked for, and
- * the mode Darwin hears completed last is the one it asked for last (a short "on" after a long "off"
- * would otherwise be completed first, and the stale "off" after it).
+ * iOS 26 has no BLSHOSDisplayInterface: BacklightServicesHost's own BLSHBacklightOSInterfaceProvider
+ * makes the transition (transitionToDisplayMode:withDuration:, mode and ramp) and its completion
+ * arrives from its own path; that method is wrapped for the panel alone.
  *
  * With display modes that complete, SpringBoard's idle timer does what it does on a phone: the lock
- * screen dims and goes dark some ten seconds after the last touch. On this phone that came seconds after
- * the first frame (the user interface takes minutes to come up), and the panel cannot really dim. Every
- * timeout of -[SBBacklightIdleTimer _effectiveTimeoutForBaseTimeout:] (dim, sleep) is a day longer:
- * the screen stays lit until the side button turns it off.
+ * screen dims and goes dark some ten seconds after the last touch. It is left to SpringBoard as it is:
+ * the CoreTelephony connection (CommCenter-noncellular, let through by mkjobs.py) answers, so
+ * SBTelephonyManager no longer resets the idle timer every second and auto-lock works while charging.
  *
  * The panel follows the display mode as well, through the kernel's backlight (hw.backlight.power,
  * Documentation/backlight.md): a mode named Off makes the panel dark when its ramp is over, one with Dim in
@@ -44,14 +45,11 @@
 typedef void (*transition_fn)(id, SEL, long long, double, id);
 typedef void (*complete_fn)(id, SEL, long long, id);
 
-typedef double (*timeout_fn)(id, SEL, double);
-
 typedef CFStringRef (*mode_name_fn)(long long);
 
 static transition_fn original_transition;
 static mode_name_fn mode_name;
 static bool trace;
-static timeout_fn original_timeout;
 static SEL complete_sel;
 
 static void
@@ -228,29 +226,50 @@ mode_name_init(void)
 	}
 }
 
-static double
-timeout(id self, SEL selector, double base)
-{
-	double t = original_timeout(self, selector, base);
+/* iOS 26: no BLSHOSDisplayInterface below; BacklightServicesHost asks
+ * BLSHBacklightOSInterfaceProvider instead, whose transitionToDisplayMode:withDuration:
+ * (v@:qd) carries the mode and ramp the same way. The panel follows it; the provider's
+ * own path completes the transition. */
+typedef void (*provider_transition_fn)(id, SEL, long long, double);
+static provider_transition_fn original_provider_transition;
 
-	return t > 0 ? t + 24 * 60 * 60 : t;
+static void
+provider_transition(id self, SEL selector, long long mode, double duration)
+{
+	int power = power_for(mode);
+	long mine = __atomic_add_fetch(&transitions, 1, __ATOMIC_SEQ_CST);
+
+	if (power > 0) {
+		set_power(power);               /* lit or dimmed from the start of the ramp */
+	}
+	if (original_provider_transition != NULL) {
+		original_provider_transition(self, selector, mode, duration);
+	}
+	if (power == 0) {
+		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(duration * 1e9)), dispatch_get_main_queue(), ^{
+			if (__atomic_load_n(&transitions, __ATOMIC_SEQ_CST) == mine) {
+				set_power(0);
+			}
+		});
+	}
 }
 
 static void
-idle_timer_init(void)
+ios26_init(void)
 {
-	Class timer = objc_getClass("SBBacklightIdleTimer");
-	Method m = timer ? class_getInstanceMethod(timer, sel_registerName("_effectiveTimeoutForBaseTimeout:")) : NULL;
-	char types[32] = "?", line[160];
+	Class provider = objc_getClass("BLSHBacklightOSInterfaceProvider");
+	SEL selector = sel_registerName("transitionToDisplayMode:withDuration:");
+	Method m = provider != NULL ? class_getInstanceMethod(provider, selector) : NULL;
+	char types[32] = "?", line[256];
 
-	if (m == NULL || !types_of(m, types, sizeof(types)) || strcmp(types, "d@:d") != 0) {
-		snprintf(line, sizeof(line), "hakios: SpringBoard: no -[SBBacklightIdleTimer _effectiveTimeoutForBaseTimeout:] (%s); idle timer left alone\n", types);
+	if (m == NULL || !types_of(m, types, sizeof(types)) || strcmp(types, "v@:qd") != 0) {
+		snprintf(line, sizeof(line), "hakios: SpringBoard: no BLSHBacklightOSInterfaceProvider display mode method (%s); backlight left alone\n", types);
 		say(line);
 		return;
 	}
-	original_timeout = (timeout_fn)method_getImplementation(m);     /* (kept before ours can be called) */
-	method_setImplementation(m, (IMP)timeout);
-	say("hakios: SpringBoard: the idle timer dims and sleeps a day later\n");
+	original_provider_transition = (provider_transition_fn)method_getImplementation(m);
+	method_setImplementation(m, (IMP)provider_transition);
+	say("hakios: SpringBoard: BLSHBacklightOSInterfaceProvider display mode changes follow the panel\n");
 }
 
 __attribute__((constructor)) static void
@@ -262,12 +281,11 @@ backlight_init(void)
 	Method done;
 	char types[32] = "?", done_types[32] = "?", line[256];
 
-	idle_timer_init();
 	mode_name_init();
 	complete_sel = sel_registerName("didCompleteTransitionToDisplayMode:withError:");
 	done = interface ? class_getInstanceMethod(interface, complete_sel) : NULL;
 	if (m == NULL || done == NULL) {
-		say("hakios: SpringBoard: no BLSHOSDisplayInterface display mode methods; backlight left alone\n");
+		ios26_init();
 		return;
 	}
 	if (!types_of(m, types, sizeof(types)) || !types_of(done, done_types, sizeof(done_types)) ||

@@ -57,6 +57,7 @@ static bool sta_on;                             /* the radio's power, as last as
 
 /* what has been asked for and not begun */
 static bool asked_power, asked_power_on, asked_scan, asked_join, asked_leave;
+static bool asked_powersave, asked_powersave_on, sta_powersave = true;
 static unsigned asked_awdl;                     /* a dwell window on the social channels, 0: none */
 static struct hakios_sta_scan asked_scan_what;
 static struct hakios_sta_join asked_join_what;
@@ -183,12 +184,13 @@ sta_runs(__unused void *parameter, __unused wait_result_t result)
 	for (;;) {
 		const struct hakios_sta_ops *ops;
 		bool power = false, power_on = false, leave = false, do_join = false, do_rejoin = false, do_scan = false;
+		bool do_powersave = false, powersave_on = false;
 		bool do_awdl = false;
 		unsigned awdl_freq = 0;
 		int error = 0;
 
 		lck_mtx_lock(&sta_lock);
-		while (sta_ops == NULL || !(asked_power || asked_leave || asked_join || asked_scan || asked_awdl)) {
+		while (sta_ops == NULL || !(asked_power || asked_leave || asked_join || asked_scan || asked_powersave || asked_awdl)) {
 			if (rejoin_at != 0 && sta_ops != NULL && mach_absolute_time() >= rejoin_at) {
 				rejoin_at = 0;
 				if (standing.ssid_length != 0 && sta_on) {
@@ -227,7 +229,7 @@ sta_runs(__unused void *parameter, __unused wait_result_t result)
 				}
 			}
 		}
-		if (!(asked_power || asked_leave || asked_join || asked_scan || asked_awdl)) {
+		if (!(asked_power || asked_leave || asked_join || asked_scan || asked_powersave || asked_awdl)) {
 			/* nothing asked: the quality tick (the wait above ends so only with a station side that has quality()) */
 			bool changed;
 
@@ -273,6 +275,10 @@ sta_runs(__unused void *parameter, __unused wait_result_t result)
 			do_scan = true;
 			scan = asked_scan_what;
 			asked_scan = false;
+		} else if (asked_powersave) {
+			do_powersave = true;
+			powersave_on = asked_powersave_on;
+			asked_powersave = false;
 		} else {
 			do_awdl = true;
 			awdl_freq = asked_awdl;
@@ -371,6 +377,10 @@ sta_runs(__unused void *parameter, __unused wait_result_t result)
 			lck_mtx_unlock(&sta_lock);
 			ops->heard(heard_one, NULL);
 			hakios_apple80211_event(HAKIOS_STA_SCAN_DONE, error);
+		} else if (do_powersave) {
+			if (ops->powersave != NULL) {
+				error = ops->powersave(powersave_on);
+			}
 		} else if (do_awdl) {
 			awdl_next = 0;
 			if (ops->awdl_listen != NULL) {
@@ -592,6 +602,28 @@ bool
 hakios_sta_join_by_darwin(void)
 {
 	return join_by_darwin;
+}
+
+int
+hakios_sta_ask_powersave(bool on)
+{
+	lck_mtx_lock(&sta_lock);
+	if (sta_ops == NULL) {
+		lck_mtx_unlock(&sta_lock);
+		return ENXIO;
+	}
+	sta_powersave = on;
+	asked_powersave = true;
+	asked_powersave_on = on;
+	lck_mtx_unlock(&sta_lock);
+	thread_wakeup((event_t)&sta_ops);
+	return 0;
+}
+
+bool
+hakios_sta_powersave(void)
+{
+	return sta_powersave;
 }
 
 int
