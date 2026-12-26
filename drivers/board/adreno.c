@@ -110,6 +110,8 @@
 #include "smmu.h"
 #include "cache.h"
 #include "adreno_profile.h"
+#include "adreno_gov.h"
+#include "thermal_core.h"
 
 #include "board.h"
 #include "log.h"
@@ -123,6 +125,7 @@ static uint32_t speed_bin;              /* which of the GPUs of this kind the fu
 static uint32_t newest_step;            /* the highest one asked for: the one that has not been seen to work */
 static char last_write[96] = "nothing written";
 static bool quiet;                      /* repeating accesses that have been announced and seen to work: say nothing */
+static bool hfi_quiet;                  /* a speed vote on the way: its two lines would be noise */
 
 /*
  * The kernel's log reaches the loader when a run is over, and a run that ends in a reset
@@ -432,14 +435,22 @@ get8(struct block *b, const char *name, uint32_t offset)
 static bool
 step_fuses(void)
 {
-	uint32_t bin, gaming;
+	uint32_t bin, gaming = 0;
 
 	announce("read the GPU's fuses in the error-corrected copy (0x784000), which Linux reads");
-	bin = get8(&qfprom, "speed bin, low", QFPROM_CORRECTED + QFPROM_GPU_SPEED_BIN);
-	bin |= get8(&qfprom, "speed bin, high", QFPROM_CORRECTED + QFPROM_GPU_SPEED_BIN + 1) << 8;
-	bin = bin >> 5 & 0xff;
+	if (gpu_profile != NULL && gpu_profile->speed_fuse_bits != 0) {
+		/* (SM8350: the device tree's nvmem cell gives the one byte and the bits of the speed bin) */
+		bin = get8(&qfprom, "speed bin", QFPROM_CORRECTED + QFPROM_GPU_SPEED_BIN);
+		bin = bin >> 5 & ((1u << gpu_profile->speed_fuse_bits) - 1u);
+	} else {
+		bin = get8(&qfprom, "speed bin, low", QFPROM_CORRECTED + QFPROM_GPU_SPEED_BIN);
+		bin |= get8(&qfprom, "speed bin, high", QFPROM_CORRECTED + QFPROM_GPU_SPEED_BIN + 1) << 8;
+		bin = bin >> 5 & 0xff;
+	}
 	speed_bin = bin;
-	gaming = get8(&qfprom, "gaming bin", QFPROM_CORRECTED + QFPROM_GPU_GAMING_BIN) >> 5 & 1;
+	if (QFPROM_GPU_GAMING_BIN != 0) {
+		gaming = get8(&qfprom, "gaming bin", QFPROM_CORRECTED + QFPROM_GPU_GAMING_BIN) >> 5 & 1;
+	}
 	/* dt: qcom,gpu-models: some speed bins are sold under another name (gpu { } alt-model, alt-bins: on the first phone 0xac and 0xbe as the 643) */
 	printf("adreno: %u: speed bin %u: %s; gaming bin %u\n", step, bin,
 	    gpu_profile == NULL ? "unknown" :
@@ -447,6 +458,9 @@ step_fuses(void)
 	    gpu_profile->alt_model : gpu_profile->model,
 	    gaming);
 
+	if (gpu_profile != NULL && gpu_profile->speed_fuse_bits != 0) {
+		return true;            /* (the phone's device tree has only the one nvmem cell: no raw copy) */
+	}
 	announce("read the same fuses where the phone's device tree has them (0x780000)");
 	bin = get8(&qfprom, "raw speed bin, low", QFPROM_GPU_SPEED_BIN);
 	bin |= get8(&qfprom, "raw speed bin, high", QFPROM_GPU_SPEED_BIN + 1) << 8;
@@ -927,6 +941,14 @@ static struct block gmu = { "gmu", 0, 0x34000 };                        /* soc: 
 #define GMU_CM3_BOOT_CONFIG     GMU_WORD(0x5001)
 #define GMU_CM3_FW_INIT_RESULT  GMU_WORD(0x501c)        /* 0xbabeface once firmware has started */
 #define GMU_CM3_CFG             GMU_WORD(0x502d)
+/* The GMU's own power counters (a6xx_reg.h's GMU_CX_GMU_POWER_COUNTER_*: the vendor's offsets
+ * less the 0x1a800-word base its gmu_core_regread subtracts). XOCLK0 counts the 19.2 MHz ticks
+ * the 3D core is busy when SELECT_0's low byte selects countable 0x20. */
+#define GMU_POWER_COUNTER_ENABLE GMU_WORD(0x5040)
+#define GMU_POWER_COUNTER_SELECT_0 GMU_WORD(0x5041)
+#define GMU_POWER_COUNTER_XOCLK_0_L GMU_WORD(0x5044)
+#define GMU_POWER_COUNTER_XOCLK_0_H GMU_WORD(0x5045)
+#define GMU_AO_GPU_CX_BUSY_MASK GMU_WORD(0x930e)
 #define GMU_ALWAYS_ON_COUNTER_L GMU_WORD(0x5088)        /* counts the 19.2 MHz crystal */
 #define GMU_ALWAYS_ON_COUNTER_H GMU_WORD(0x5089)
 #define GMU_SPTPRAC_PWR_CLK_STATUS GMU_WORD(0x50d0)     /* bit 6: the 3D core has no power, bit 7: no clock */
@@ -1216,7 +1238,8 @@ to_memory(vm_offset_t start, vm_size_t size)
 	hakios_barrier();
 }
 
-#define SPACE_TABLES            1024            /* 2 GB of addresses, were they all in use */
+#define SPACE_TABLES            6400            /* 6144 leaves of 2 MiB for the 12 GiB BO range, 3 for the fixed low blocks,
+						   13 level-2 tables and the root: the whole 16 GiB address space, with room */
 
 struct gpu_space {
 	const char *name;
@@ -1230,6 +1253,7 @@ struct gpu_space {
 		bool changed;           /* since it was last written out of this processor's cache (space_commit()) */
 	} tables[SPACE_TABLES];
 	uint64_t *last_entry, *last_table;      /* the level 2 entry looked up last, and its table */
+	uint64_t *last_l2_entry, *last_l2_table; /* ... and the root entry, and its level 2 table */
 	uint32_t last_changed;                  /* the table an entry was written in last */
 };
 
@@ -1329,8 +1353,15 @@ space_map(struct gpu_space *space, uint64_t address, uint64_t phys, uint64_t att
 	if (space->root == NULL && (unmap || (space->root = space_new_table(space)) == NULL)) {
 		return unmap;
 	}
-	level2 = space_next(space, &space->root[address >> 30 & 0x1ff], !unmap);
+	if (space->last_l2_entry == &space->root[address >> 30 & 0x1ff]) {
+		level2 = space->last_l2_table;          /* page after page of one buffer: the same 1 GB table */
+	} else {
+		level2 = space_next(space, &space->root[address >> 30 & 0x1ff], !unmap);
+		space->last_l2_entry = &space->root[address >> 30 & 0x1ff];
+		space->last_l2_table = level2;
+	}
 	if (level2 == NULL) {
+		space->last_l2_entry = NULL;
 		return unmap;
 	}
 	if (space->last_entry == &level2[address >> 21 & 0x1ff]) {
@@ -2205,9 +2236,11 @@ hfi_send(const char *what, uint32_t id, uint32_t *message, uint32_t words)
 	bool answered = false;
 
 	message[0] = id | words << 8 | number << 20;
-	printf("adreno: %u: about to send the GMU %s: message %u, %u words, number %u\n", step, what, id, words, number);
-	snprintf(last_write, sizeof(last_write), "step %u sent the GMU message %u (%s)", step, id, what);
-	hold(true);
+	if (!hfi_quiet) {
+		printf("adreno: %u: about to send the GMU %s: message %u, %u words, number %u\n", step, what, id, words, number);
+		snprintf(last_write, sizeof(last_write), "step %u sent the GMU message %u (%s)", step, id, what);
+		hold(true);
+	}
 	for (uint32_t i = 0; i < (words + 3) / 4 * 4; i++) {
 		data[at] = i < words ? message[i] : 0xfafafafa;
 		at = (at + 1) % HFI_QUEUE_WORDS;
@@ -2238,7 +2271,9 @@ hfi_send(const char *what, uint32_t id, uint32_t *message, uint32_t words)
 		}
 		return false;
 	}
-	printf("adreno: %u: the GMU accepts %s\n", step, what);
+	if (!hfi_quiet) {
+		printf("adreno: %u: the GMU accepts %s\n", step, what);
+	}
 	return true;
 }
 
@@ -2274,6 +2309,8 @@ static struct block gpu = { "gpu", 0, 0x40000 };                        /* soc: 
 #define GMU_CORE_GRANTED        (1u << 31)      /* of gmu2host_intr_info */
 
 static uint32_t core_khz;               /* the 3D core's speed, as asked of the GMU */
+static uint32_t core_speed_index = 1;   /* ... the step of the profile it is */
+static uint32_t core_speed_max = 1;     /* ... and the top step this boot may ask for */
 
 /*
  * What the vendor's driver sends at this point (a6xx_hfi_start; Linux the same with fewer
@@ -2343,11 +2380,21 @@ step_core_power(void)
 		return false;
 	}
 
-	if (PE_parse_boot_argn("adreno_speed", &speed, sizeof(speed)) && speed >= 1 && speed < perf.gpu_levels) {
-		vote[2] = speed;
+	{
+		uint32_t gov = 1;
+
+		PE_parse_boot_argn("gpu_gov", &gov, sizeof(gov));
+		/* With the governor on, the boot starts at the top step this boot allows (adreno_speed=, else
+		 * the highest the board lists) and the governor brings it down; gpu_gov=0 keeps the fixed old way. */
+		vote[2] = gov && perf.gpu_levels > 1 ? perf.gpu_levels - 1 : gpu_profile->default_speed;
+		if (PE_parse_boot_argn("adreno_speed", &speed, sizeof(speed)) && speed >= 1 && speed < perf.gpu_levels) {
+			vote[2] = speed;
+		}
+		core_speed_max = vote[2];
+		core_speed_index = vote[2];
 	}
 	core_khz = speeds[vote[2]].khz;
-	printf("adreno: %u: the speed wanted: %u MHz\n", step, core_khz / 1000);
+	printf("adreno: %u: the speed wanted: %u MHz (top %u MHz)\n", step, core_khz / 1000, speeds[core_speed_max].khz / 1000);
 	announce("send the GMU its tables (speeds and supply levels, bus votes), \"start\", and the speed wanted; "
 	    "from here on it casts votes in RPMh by itself");
 	if (!hfi_send("the table of speeds", HFI_PERF_TABLE, &perf.header, sizeof(perf) / 4) ||
@@ -2379,6 +2426,12 @@ step_core_power(void)
 	if (!hfi_send("\"start\"", HFI_START, start, 1)) {
 		return false;
 	}
+	/* The GMU's power counter XOCLK0 counts the 19.2 MHz ticks the 3D core is busy (a6xx.c: busy mask
+	 * 0xff000000, countable 0x20 in SELECT_0's low byte, then the counters enabled). */
+	put(&gmu, "ao_gpu_cx_busy_mask", GMU_AO_GPU_CX_BUSY_MASK, 0xff000000);
+	put(&gmu, "power_counter_select_0", GMU_POWER_COUNTER_SELECT_0,
+	    (rd(gmu.base + GMU_POWER_COUNTER_SELECT_0) & 0xffffff00u) | 0x20);
+	put(&gmu, "power_counter_enable", GMU_POWER_COUNTER_ENABLE, 1);
 	printf("adreno: %u: measured: the 3D core's clock runs at %u Hz (%u MHz was asked for), the GMU's in it at %u Hz\n", step,
 	    measure_quietly(GPUCC_DEBUG_GX_GFX3D), core_khz / 1000, measure_quietly(GPUCC_DEBUG_GX_GMU));
 
@@ -2639,7 +2692,9 @@ step_core_space(void)
  * (Step 21 is what tells whether the 3D core gets out of secure mode with it.) There was a
  * boot-arg adreno_zap=0 for the second and later runs of a started phone; nothing reads it now.
  */
-#define ZAP_MEMORY              0x8b71a000ull
+#define ZAP_MEMORY_DEFAULT      0x8b71a000ull
+static uint64_t zap_memory = ZAP_MEMORY_DEFAULT;       /* soc: adreno { } zap-memory */
+#define ZAP_MEMORY              zap_memory
 #define ZAP_MEMORY_SIZE         0x2000u
 
 /* TrustZone is to give the zap shader up, and its memory with it. */
@@ -3177,6 +3232,7 @@ gpu_block_stop(void)
 		core_is_on = false;
 	}
 	if (gmu_talks) {
+		put(&gmu, "power_counter_enable", GMU_POWER_COUNTER_ENABLE, 0);
 		hfi_send("\"slumber\"", HFI_PREPARE_SLUMBER, slumber, 3);
 		if (!wait_for(&gmu, GMU_AO_GPU_CX_BUSY_STATUS, 1u << 23, 0, 100)) {
 			get(&gmu, "ao_gpu_cx_busy_status", GMU_AO_GPU_CX_BUSY_STATUS);
@@ -3334,8 +3390,8 @@ hakios_adreno_quiesce(void)
  * such a submission is only reported, and the GPU stays stopped.
  */
 #define GPU_CHIP_ID             (gpu_profile ? (uint64_t)gpu_profile->chip_id : 0x06030500ull)
-#define GPU_ADDRESSES_START     0x20000000ull   /* above everything the steps use; below 4 GB, as Linux keeps them */
-#define GPU_ADDRESSES_SIZE      0xe0000000ull
+#define GPU_ADDRESSES_START     0x100000000ull  /* user BOs: above the 32-bit range, as Linux and K90 place them */
+#define GPU_ADDRESSES_SIZE      0x300000000ull  /* 12 GiB, up to 0x400000000: the 16 GiB the 3D core's SMMU translates */
 #define GPU_FENCE_AT            0x40            /* in the scratch page */
 #define GPU_TIMES_AT            0x400           /* ... and when the core began and ended each of its last submissions */
 #define GPU_TIMES               64
@@ -3369,7 +3425,7 @@ uint32_t gpu_log;                       /* boot-arg gpu_log=1: a line for every 
 extern void hakios_tl(const char *format, ...) __printflike(1, 2);
 static struct {
 	uint64_t start, size;
-} gpu_free[1024];                       /* the addresses not in use, in order */
+} gpu_free[4096];                       /* the addresses not in use, in order */
 static unsigned gpu_free_count;
 
 /*
@@ -3461,6 +3517,7 @@ hakios_gpu_stop(void)
 	if (gpu_kept) {
 		uint32_t waited = 0;
 
+		hakios_adreno_gov_stop();               /* no speed vote while the core is being given back */
 		gpu_kept = false;                       /* (nothing more is taken) */
 		quiet = false;
 		/*
@@ -3510,6 +3567,69 @@ hakios_adreno_core_mhz(void)
 	}
 	hz = measure(GPUCC_DEBUG_GX_GFX3D);
 	return hz == MEASURE_FAILED ? 0 : (hz + 500000) / 1000000;
+}
+
+/* ---- the speed steps, for the governor (board/adreno_gov.c) ------------------------------------------- */
+
+uint32_t
+hakios_adreno_speed_count(void)
+{
+	return gpu_profile != NULL ? gpu_profile->speed_count : 0;
+}
+
+uint32_t
+hakios_adreno_speed_khz(uint32_t index)
+{
+	if (gpu_profile == NULL || index >= gpu_profile->speed_count) {
+		return 0;
+	}
+	return gpu_profile->speeds[index].khz;
+}
+
+uint32_t
+hakios_adreno_speed_current_index(void)
+{
+	return core_speed_index;
+}
+
+uint32_t
+hakios_adreno_speed_max_index(void)
+{
+	return core_speed_max;
+}
+
+/* One HFI GX_BW_PERF_VOTE (message 30): ack type 1, the step, no bandwidth change. */
+bool
+hakios_adreno_speed_set(uint32_t index)
+{
+	uint32_t vote[4] = { 0, 1, index, HFI_NO_INDEX };
+	bool ok;
+
+	if (!gpu_kept || !gmu_talks || gpu_profile == NULL || index < 1 || index >= gpu_profile->speed_count) {
+		return false;
+	}
+	hfi_quiet = true;
+	ok = hfi_send("the speed wanted", HFI_GX_BW_PERF_VOTE, vote, 4);
+	hfi_quiet = false;
+	if (ok) {
+		core_speed_index = index;
+		core_khz = gpu_profile->speeds[index].khz;
+	}
+	return ok;
+}
+
+/* The GMU's GPU-busy counter XOCLK0, in 19.2 MHz ticks (the vendor's perfctr_pwr_lo). */
+uint64_t
+hakios_adreno_busy_ticks(void)
+{
+	uint32_t lo, hi;
+
+	if (!gpu_kept || !gmu_talks || gmu.base == 0) {
+		return 0;
+	}
+	lo = rd(gmu.base + GMU_POWER_COUNTER_XOCLK_0_L);
+	hi = rd(gmu.base + GMU_POWER_COUNTER_XOCLK_0_H);
+	return ((uint64_t)hi << 32) | lo;
 }
 
 /* The answers to msm's GET_PARAM (Linux's adreno_get_param for this GPU; the numbers are msm_drm.h's). */
@@ -3636,7 +3756,7 @@ hakios_gpu_address_free(uint64_t address, uint64_t size)
 		 * These addresses are lost: there is no room to remember the hole, and handing
 		 * them out again without remembering would hand out somebody's live buffer. It
 		 * is counted rather than passed over in silence, because a program that makes
-		 * and frees buffers in an order that leaves 1024 holes loses address space
+		 * and frees buffers in an order that leaves 4096 holes loses address space
 		 * steadily and nothing else would say so.
 		 */
 		gpu_va_lost += size;
@@ -3650,7 +3770,7 @@ hakios_gpu_address_free(uint64_t address, uint64_t size)
  * What the 3D core's address space holds, for whoever prints the GPU's numbers (gpu_va=1).
  * `largest` is the longest run of addresses still free -- what the biggest buffer that can
  * still be made is bounded by -- and `most` is the most holes there have ever been at once,
- * which is the distance to the one way this allocator fails: at 1024 it starts losing them.
+ * which is the distance to the one way this allocator fails: at 4096 it starts losing them.
  */
 void
 hakios_gpu_space(uint64_t *used, uint32_t *live, uint64_t *largest, unsigned *holes, unsigned *most, uint64_t *lost,
@@ -3901,7 +4021,8 @@ gx_on(const char *when)
  * full and the core is not reading it.
  */
 uint32_t
-hakios_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t count)
+hakios_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t count,
+    void (*before_send)(uint32_t fence, void *arg), void *arg)
 {
 	uint32_t wanted, room = 0;
 
@@ -3954,6 +4075,13 @@ hakios_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t cou
 	ring(CORE_SCRATCH_ADDRESS + GPU_FENCE_AT);
 	ring(0);
 	ring(gpu_fence);
+	/*
+	 * Let the caller mark the surfaces this submission writes before the GPU is told to run it: the display's driver
+	 * must never read an old "drawn" mark while the GPU is already writing the new frame into that surface.
+	 */
+	if (before_send != NULL) {
+		before_send(gpu_fence, arg);
+	}
 	ring_send();
 	return gpu_fence;
 }
@@ -4160,6 +4288,37 @@ static struct block tsens = { "tsens1", 0, 0x200 };                     /* soc: 
 #define TSENS_STATUS(sensor)    (0xa0 + 4 * (sensor))
 #define TSENS_VALID             (1u << 21)
 
+int32_t
+hakios_adreno_gpu_tenths(int32_t *second)
+{
+	int32_t tenths[2] = { TH_NONE, TH_NONE };
+
+	if (tsens.phys == 0) {
+		if (second != NULL) {
+			*second = TH_NONE;
+		}
+		return TH_NONE;
+	}
+	need(&tsens);
+	for (unsigned i = 0; i < 2; i++) {
+		for (unsigned again = 0; again < 16 && tenths[i] == TH_NONE; again++) {
+			uint32_t status = rd(tsens.base + TSENS_STATUS(1 + i));
+
+			if (status & TSENS_VALID) {
+				int32_t t = (int32_t)(status << 20) >> 20;
+
+				if (t >= TH_PLAUSIBLE_LOW && t <= TH_PLAUSIBLE_HIGH) {
+					tenths[i] = t;
+				}
+			}
+		}
+	}
+	if (second != NULL) {
+		*second = tenths[1];
+	}
+	return tenths[0] > tenths[1] ? tenths[0] : tenths[1];
+}
+
 void
 hakios_adreno_minute(void)
 {
@@ -4168,17 +4327,7 @@ hakios_adreno_minute(void)
 	if (!gpu_kept || tsens.phys == 0) {
 		return;
 	}
-	need(&tsens);
-	for (unsigned i = 0; i < 2; i++) {
-		tenths[i] = -2730;
-		for (unsigned again = 0; again < 16 && tenths[i] == -2730; again++) {
-			uint32_t status = rd(tsens.base + TSENS_STATUS(1 + i));
-
-			if (status & TSENS_VALID) {
-				tenths[i] = (int32_t)(status << 20) >> 20;
-			}
-		}
-	}
+	tenths[0] = hakios_adreno_gpu_tenths(&tenths[1]);
 	printf("adreno: the GPU's sensors read %d.%d and %d.%d degrees; its clock is set to %u MHz\n", tenths[0] / 10,
 	    tenths[0] % 10 < 0 ? -(tenths[0] % 10) : tenths[0] % 10, tenths[1] / 10,
 	    tenths[1] % 10 < 0 ? -(tenths[1] % 10) : tenths[1] % 10, core_khz / 1000);
@@ -4256,16 +4405,17 @@ display_layout_known(void)
 static void
 display_probe(void)
 {
-	uint32_t saved_fine = fine, line, frame, shown, counting, frames[2], lines[2], bus;
+	uint32_t saved_fine = fine, line, frame, shown, counting, frames[2], lines[2], bus, clock;
 	uint64_t times[2];
 
 	step = newest_step = 0;
 	fine = 1;
 	disp_intf = (struct block){ "intf1", display->intf_page, 0x1000 };
 	announce("the display: has its clock controller its bus clock (gcc 0x127004; GCC answers always)");
-	if (get(&gcc, "disp_ahb_cbcr", GCC_DISP_AHB_CBCR) & CBCR_OFF) {
+	clock = get(&gcc, "disp_ahb_cbcr", GCC_DISP_AHB_CBCR);
+	if (!(clock & CBCR_ENABLE) || (clock & CBCR_OFF)) {
 		announce("turn the bus clock of the display's clock controller on (gcc 0x127004 bit 0: THE ONE WRITE)");
-		put(&gcc, "disp_ahb_cbcr", GCC_DISP_AHB_CBCR, rd(gcc.base + GCC_DISP_AHB_CBCR) | CBCR_ENABLE);
+		put(&gcc, "disp_ahb_cbcr", GCC_DISP_AHB_CBCR, clock | CBCR_ENABLE);
 		sleep_ms(10);
 	}
 	/*
@@ -4563,6 +4713,7 @@ blocks_of_board(void)
 	gbif.phys = board->adreno.gpu + 4 * 0x3c00;
 	cx_misc.phys = board->adreno.cx_misc;
 	rscc.phys = board->adreno.rscc;
+	zap_memory = board->adreno.zap_memory != 0 ? board->adreno.zap_memory : ZAP_MEMORY_DEFAULT;
 	smmu.phys = board->adreno.smmu;
 	pdc.phys = board->adreno.pdc;
 	tsens.phys = board->adreno.tsens;
@@ -4617,6 +4768,8 @@ hakios_adreno_init(void)
 			} else printf("display-clocks: upstream clock disabled; not reading DISPCC\n");
 		}
 	}
+	/* (the probe's accesses wait adreno_pause too, read before it rather than after this) */
+	PE_parse_boot_argn("adreno_pause", &pause_ms, sizeof(pause_ms));
 	if (PE_parse_boot_argn("display_probe", &only, sizeof(only)) && only) {
 		if (display_layout_known()) {
 			display_probe();
@@ -4689,6 +4842,7 @@ hakios_adreno_init(void)
 				    gpu_va >= 2 ? ", with that much again left unmapped after every buffer" : "",
 				    gpu_va);
 			}
+			hakios_adreno_gov_start();
 			HakiosGPUStart();
 			return;
 		}

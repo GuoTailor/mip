@@ -1,0 +1,38 @@
+--- /tmp/mesa-orig/mesa-26.2.5/src/freedreno/ir3/ir3_shader.h	2026-10-14 23:12:24
++++ mesa-26.2.5/src/freedreno/ir3/ir3_shader.h	2026-12-19 08:47:44
+@@ -653,6 +653,11 @@
+     * which is pointed to by so->binning:
+     */
+    bool binning_pass;
++
++   /* Compiled with the preamble pass off: the second compile of a stage that used private memory
++    * with it (create_variant, ANNIBALE_IR3_SPILL_RETRY=1). Not part of the disk cache's range.
++    */
++   bool no_preamble;
+    //	union {
+    struct ir3_shader_variant *binning;
+    struct ir3_shader_variant *nonbinning;
+@@ -1208,7 +1213,7 @@
+ struct ir3_shader_variant *
+ ir3_shader_get_variant(struct ir3_shader *shader, const struct ir3_shader_key *key,
+                        bool binning_pass, bool write_disasm,
+-                       void (*upload)(struct ir3_shader_variant *v, void *),
++                       bool (*upload)(struct ir3_shader_variant *v, void *),
+                        void *arg);
+ 
+ struct ir3_shader *
+@@ -1251,8 +1256,13 @@
+ static inline int
+ ir3_find_output(const struct ir3_shader_variant *so, gl_varying_slot slot)
+ {
++   /* Binning drops varying stores without renumbering later outputs.
++    * Holes have a zero slot (VARYING_SLOT_POS) but no register. A fully
++    * aliased fragment output also has no register, yet still writes its RT.
++    */
+    for (unsigned j = 0; j < so->outputs_count; j++)
+-      if (so->outputs[j].slot == slot)
++      if (so->outputs[j].slot == slot &&
++          (so->outputs[j].regid != INVALID_REG || so->outputs[j].aliased_components))
+          return j;
+ 
+    /* it seems optional to have a OUT.BCOLOR[n] for each OUT.COLOR[n]

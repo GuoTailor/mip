@@ -11,6 +11,8 @@
  * costs milliseconds and nothing else.
  */
 #include <sys/param.h>
+#include <sys/malloc.h>
+#include <sys/sysctl.h>
 #include <sys/systm.h>
 #include <sys/callout.h>
 #include <sys/kdb.h>
@@ -18,7 +20,9 @@
 #include <sys/mutex.h>
 #include <sys/pcpu.h>
 #include <sys/proc.h>
+#include <sys/rwlock.h>
 #include <sys/sx.h>
+#include <sys/time.h>
 #include <vm/vm.h>
 #include <vm/vm_extern.h>
 #include <vm/pmap.h>
@@ -519,6 +523,83 @@ __mtx_unlock_flags(volatile uintptr_t *c, int opts, const char *file, int line)
 	word_unlock(c);
 }
 
+/* rwlocks of MHI (kernel/lx/patches/include-linux-rwlock-mhi.patch): readers count, the top bit is a writer */
+#define LX_RW_WRITER	((uintptr_t)1 << (sizeof(uintptr_t) * 8 - 1))
+
+void
+lx_rw_init(struct rwlock *rw)
+{
+	lx_os_lock();
+	rw->rw_lock = 0;
+	lx_os_unlock();
+}
+
+void
+lx_rw_rlock(struct rwlock *rw)
+{
+	lx_os_lock();
+	while (rw->rw_lock & LX_RW_WRITER) {
+		lx_os_sleep(&rw->rw_lock, SLICE_NS);
+	}
+	rw->rw_lock++;
+	lx_os_unlock();
+}
+
+void
+lx_rw_runlock(struct rwlock *rw)
+{
+	lx_os_lock();
+	if ((rw->rw_lock & ~LX_RW_WRITER) != 0) {
+		rw->rw_lock--;
+	}
+	lx_os_wakeup(&rw->rw_lock);
+	lx_os_unlock();
+}
+
+void
+lx_rw_wlock(struct rwlock *rw)
+{
+	lx_os_lock();
+	while (rw->rw_lock != 0) {
+		lx_os_sleep(&rw->rw_lock, SLICE_NS);
+	}
+	rw->rw_lock = LX_RW_WRITER;
+	lx_os_unlock();
+}
+
+void
+lx_rw_wunlock(struct rwlock *rw)
+{
+	lx_os_lock();
+	rw->rw_lock = 0;
+	lx_os_wakeup(&rw->rw_lock);
+	lx_os_unlock();
+}
+
+/* FreeBSD's busy-wait and sleep, for linux/delay.h */
+void
+DELAY(int usec)
+{
+	unsigned long long until = lx_os_nanoseconds() + (unsigned long long)(usec > 0 ? usec : 0) * 1000ull;
+
+	while (lx_os_nanoseconds() < until) {
+		__asm__ volatile("nop");
+	}
+}
+
+int
+pause_sbt(const char *wmesg, sbintime_t sbt, sbintime_t pr, int flags)
+{
+	unsigned long long ns = (unsigned long long)(sbt >> 32) * 1000000000ull +
+	    ((((uint64_t)sbt & 0xffffffffu) * 1000000000ull) >> 32);
+
+	(void)wmesg;
+	(void)pr;
+	(void)flags;
+	lx_pause_ms((unsigned)((ns + 999999ull) / 1000000ull));
+	return (0);
+}
+
 /* ---- waiting for something ---------------------------------------------------------------------- */
 
 void
@@ -819,6 +900,46 @@ lkpi_kmalloc(size_t size, gfp_t flags)
 	return (block + 2);
 }
 
+void *
+lkpi_kvmalloc(size_t size, gfp_t flags)
+{
+	return (lkpi_kmalloc(size, flags));
+}
+
+/* (FreeBSD's malloc, for the LinuxKPI headers that reach it: memory is the same kmalloc memory) */
+struct malloc_type M_KMALLOC[1];
+
+#undef malloc
+#undef free
+void *
+malloc(size_t size, struct malloc_type *type, int flags)
+{
+	(void)type;
+	return (lkpi_kmalloc(size, (gfp_t)flags));
+}
+
+void
+free(void *memory, struct malloc_type *type)
+{
+	(void)type;
+	lkpi_kfree(memory);
+}
+
+vm_offset_t
+linux_alloc_kmem(gfp_t flags, unsigned int order)
+{
+	(void)flags;
+	return ((vm_offset_t)lx_os_alloc((unsigned long)PAGE_SIZE << order));
+}
+
+void
+linux_free_kmem(vm_offset_t address, unsigned int order)
+{
+	if (address != 0) {
+		lx_os_free((void *)address, (unsigned long)PAGE_SIZE << order);
+	}
+}
+
 void
 lkpi_kfree(const void *memory)
 {
@@ -856,16 +977,19 @@ iounmap(void *address)
  * or the other way round. The first part of it is handed out for good, a stretch at a time
  * (rings); the rest is slots of one size, taken and given back (buffers).
  */
-#define POOL_SIZE	(44u << 20)
-#define POOL_RINGS	(12u << 20)		/* (the data path's rings and link descriptors come to about 6 MB) */
+#define POOL_SIZE_AHB	(44u << 20)		/* (the WCN6750: rings 12 MB, the rest buffers) */
+#define POOL_RINGS_AHB	(12u << 20)		/* (the data path's rings and link descriptors come to about 6 MB) */
+#define POOL_SIZE_PCIE	(80u << 20)		/* (the WCN6855: MHI, QMI target memory and CE/DP rings; board wifi { } early-pool-mb) */
+#define POOL_RINGS_PCIE	(48u << 20)
 #define POOL_SLOT	4096u
-#define POOL_SLOTS	((POOL_SIZE - POOL_RINGS) / POOL_SLOT)
+#define POOL_SLOTS_MAX	((POOL_SIZE_PCIE - POOL_RINGS_PCIE) / POOL_SLOT)
 
 static struct {
 	uint8_t *memory;
 	unsigned long long address;		/* the radio's, of the first byte */
-	uint32_t rings_used;
-	uint32_t free_slots[POOL_SLOTS], free_count;
+	uint32_t size, rings;			/* bytes: the whole piece, and its first part for rings */
+	uint32_t rings_used, slot_count;
+	uint32_t free_slots[POOL_SLOTS_MAX], free_count;
 } pool;
 
 int
@@ -874,47 +998,67 @@ lx_pool_init(void)
 	if (pool.memory != NULL) {
 		return (0);
 	}
-	pool.memory = lx_os_radio_memory(POOL_SIZE, &pool.address);
+	if (lx_os_radio_model() == 1) {
+		pool.size = POOL_SIZE_PCIE;
+		pool.rings = POOL_RINGS_PCIE;
+	} else {
+		pool.size = POOL_SIZE_AHB;
+		pool.rings = POOL_RINGS_AHB;
+	}
+	pool.memory = lx_os_radio_memory(pool.size, &pool.address);
 	if (pool.memory == NULL) {
 		return (ENOMEM);
 	}
-	for (uint32_t i = 0; i < POOL_SLOTS; i++) {
-		pool.free_slots[i] = POOL_SLOTS - 1 - i;
+	pool.slot_count = (pool.size - pool.rings) / POOL_SLOT;
+	for (uint32_t i = 0; i < pool.slot_count; i++) {
+		pool.free_slots[i] = pool.slot_count - 1 - i;
 	}
-	pool.free_count = POOL_SLOTS;
-	printf("lx: %u MB for the radio to read and write; it knows them from %#llx on\n", POOL_SIZE >> 20, pool.address);
+	pool.free_count = pool.slot_count;
+	printf("lx: %u MB for the radio to read and write; it knows them from %#llx on\n", pool.size >> 20, pool.address);
 	return (0);
 }
 
 static bool
 in_pool(const void *memory, size_t size)
 {
-	return ((const uint8_t *)memory >= pool.memory && (const uint8_t *)memory + size <= pool.memory + POOL_SIZE);
+	return ((const uint8_t *)memory >= pool.memory && (const uint8_t *)memory + size <= pool.memory + pool.size);
 }
 
 void *
 linux_dma_alloc_coherent(struct device *dev, size_t size, dma_addr_t *dma_handle, gfp_t flag)
 {
-	uint32_t at;
+	uint32_t at, pages, span, align;
 
 	/* (a size that rounding up would carry past the largest there is, back to a few bytes: none, as Linux's) */
-	if (size > POOL_RINGS) {
+	if (size == 0 || size > pool.rings) {
 		printf("lx: no room for %zu more bytes of rings\n", size);
 		return (NULL);
 	}
-	size = roundup2(size, 64);
-	lx_os_lock();
 	/*
-	 * (as Linux gives it: a piece of a page or more starts on a page -- what the firmware is handed whole, the QMI target
-	 * memory's chunks, may need it -- and a smaller one on 64 bytes)
+	 * Linux's arm64 IOMMU allocator gives each coherent allocation an IOVA aligned to the
+	 * power of two at or above its page count, and keeps the sub-128K allocations rounded up
+	 * to that power of two (linux/dma-iommu.c iommu_dma_alloc_iova and iova.c alloc_iova).
+	 * What the firmware is handed as its DDR has to follow that contract: address alignment
+	 * and reservation span alike.
 	 */
-	at = size >= 4096 ? roundup2(pool.rings_used, 4096) : pool.rings_used;
-	if (pool.memory == NULL || at + size > POOL_RINGS) {
+	pages = (uint32_t)((size + PAGE_SIZE - 1) >> PAGE_SHIFT);
+	span = 1;
+	while (span < pages) {
+		span <<= 1;
+	}
+	align = span << PAGE_SHIFT;
+	if (pages >= 32) {
+		span = pages;
+	}
+	span <<= PAGE_SHIFT;
+	lx_os_lock();
+	at = roundup2(pool.rings_used, align);
+	if (pool.memory == NULL || at + span > pool.rings) {
 		lx_os_unlock();
 		printf("lx: no room for %zu more bytes of rings\n", size);
 		return (NULL);
 	}
-	pool.rings_used = at + size;
+	pool.rings_used = at + span;
 	lx_os_unlock();
 	bzero(pool.memory + at, size);
 	*dma_handle = pool.address + at;
@@ -958,7 +1102,7 @@ pmap_kextract(vm_offset_t va)
 dma_addr_t
 lkpi_dma_map_phys(struct device *dev, vm_paddr_t address, size_t length, enum dma_data_direction direction, unsigned long attributes)
 {
-	if (address < pool.address || address + length > pool.address + POOL_SIZE) {
+	if (address < pool.address || address + length > pool.address + pool.size) {
 		printf("lx: memory is given to the radio that it cannot reach (%zu bytes)\n", length);
 		return (DMA_MAPPING_ERROR);
 	}
@@ -1008,7 +1152,7 @@ linuxkpi_dev_alloc_skb(size_t size, gfp_t gfp)
 	skb->prev = skb->next = skb;
 	skb->shinfo = (struct skb_shared_info *)((uint8_t *)skb + roundup2(sizeof(struct sk_buff), 64));
 	skb->truesize = size + NET_SKB_PAD;
-	skb->head = skb->data = pool.memory + POOL_RINGS + (size_t)slot * POOL_SLOT;
+	skb->head = skb->data = pool.memory + pool.rings + (size_t)slot * POOL_SLOT;
 	skb_reset_tail_pointer(skb);
 	skb->end = skb->head + size + NET_SKB_PAD;
 	skb_reserve(skb, NET_SKB_PAD);
@@ -1021,9 +1165,9 @@ linuxkpi_kfree_skb(struct sk_buff *skb)
 	if (skb == NULL) {
 		return;
 	}
-	if (in_pool(skb->head, 1) && skb->head >= pool.memory + POOL_RINGS) {
+	if (in_pool(skb->head, 1) && skb->head >= pool.memory + pool.rings) {
 		lx_os_lock();
-		pool.free_slots[pool.free_count++] = (uint32_t)((skb->head - (pool.memory + POOL_RINGS)) / POOL_SLOT);
+		pool.free_slots[pool.free_count++] = (uint32_t)((skb->head - (pool.memory + pool.rings)) / POOL_SLOT);
 		lx_os_unlock();
 	}
 	lkpi_kfree(skb->m);
@@ -1053,10 +1197,143 @@ linuxkpi_firmware_request_nowarn(const struct linuxkpi_firmware **out, const cha
 	return (0);
 }
 
+int
+linuxkpi_request_firmware(const struct linuxkpi_firmware **out, const char *name, struct device *dev)
+{
+	return (linuxkpi_firmware_request_nowarn(out, name, dev));
+}
+
 void
 linuxkpi_release_firmware(const struct linuxkpi_firmware *fw)
 {
 	lkpi_kfree(fw);
+}
+
+/* ---- the rest LinuxKPI's headers reach for ------------------------------------------------------- */
+
+void
+ida_init(struct ida *ida)
+{
+	bzero(ida, sizeof(*ida));
+}
+
+void
+ida_remove(struct ida *ida, int id)
+{
+	(void)idr_remove(&ida->idr, id);
+}
+
+int
+ida_simple_get(struct ida *ida, unsigned int start, unsigned int end, gfp_t gfp)
+{
+	int limit = end > 0x7fffffffu ? 0 : (int)end;
+
+	return (idr_alloc(&ida->idr, (void *)1, (int)start, limit, gfp));
+}
+
+void
+ida_simple_remove(struct ida *ida, unsigned int id)
+{
+	ida_remove(ida, (int)id);
+}
+
+int
+ida_pre_get(struct ida *ida, gfp_t gfp)
+{
+	return (0);
+}
+
+void
+ida_destroy(struct ida *ida)
+{
+	idr_destroy(&ida->idr);
+}
+
+char *
+kasprintf(gfp_t gfp, const char *fmt, ...)
+{
+	char small[512];
+	char *buffer;
+	va_list list;
+	int length;
+
+	va_start(list, fmt);
+	length = vsnprintf(small, sizeof(small), fmt, list);
+	va_end(list);
+	if (length < 0) {
+		return (NULL);
+	}
+	buffer = lkpi_kmalloc((size_t)length + 1, gfp);
+	if (buffer == NULL) {
+		return (NULL);
+	}
+	if ((size_t)length < sizeof(small)) {
+		memcpy(buffer, small, (size_t)length + 1);
+	} else {
+		va_start(list, fmt);
+		vsnprintf(buffer, (size_t)length + 1, fmt, list);
+		va_end(list);
+	}
+	return (buffer);
+}
+
+bool
+linux_flush_work(struct work_struct *work)
+{
+	struct lx_workqueue *queue;
+	bool waited = false;
+
+	if (work == NULL || work->work_queue == NULL) {
+		return (false);
+	}
+	queue = __containerof(work->work_queue, struct lx_workqueue, shown);
+	lx_os_lock();
+	while ((atomic_read(&work->state) != WORK_IDLE || queue->running == work) &&
+	    queue->thread != lx_os_thread_self()) {
+		lx_os_sleep(&queue->running, SLICE_NS);
+		waited = true;
+	}
+	lx_os_unlock();
+	return (waited);
+}
+
+/* (sysfs attributes of the Linux device model are not shown under XNU; nothing is registered) */
+struct sysctl_oid *
+sysctl_add_oid(struct sysctl_ctx_list *clist, struct sysctl_oid_list *parent, int nbr, const char *name, int kind,
+    void *arg1, intmax_t arg2, int (*handler)(SYSCTL_HANDLER_ARGS), const char *fmt, const char *descr, const char *label)
+{
+	(void)clist;
+	(void)parent;
+	(void)nbr;
+	(void)name;
+	(void)kind;
+	(void)arg1;
+	(void)arg2;
+	(void)handler;
+	(void)fmt;
+	(void)descr;
+	(void)label;
+	return (NULL);
+}
+
+int
+sysctl_remove_name(struct sysctl_oid *parent, const char *name, int del, int recurse)
+{
+	(void)parent;
+	(void)name;
+	(void)del;
+	(void)recurse;
+	return (0);
+}
+
+int
+sysctl_handle_string(SYSCTL_HANDLER_ARGS)
+{
+	(void)oidp;
+	(void)arg1;
+	(void)arg2;
+	(void)req;
+	return (0);
 }
 
 /* ---- what the files built so far name and do not get to --------------------------------------------- */
@@ -1329,7 +1606,7 @@ void
 lx_memory_say(void)
 {
 	lx_tell("lx: memory: %ld pieces of the kernel's out, %ld KB; of the radio's %u MB: %u KB of rings, %u of %u buffers out\n",
-	    allocations, allocated >> 10, POOL_SIZE >> 20, pool.rings_used >> 10, POOL_SLOTS - pool.free_count, POOL_SLOTS);
+	    allocations, allocated >> 10, pool.size >> 20, pool.rings_used >> 10, pool.slot_count - pool.free_count, pool.slot_count);
 }
 
 int
@@ -1341,5 +1618,8 @@ lx_base_init(void)
 		return (0);
 	}
 	begun = true;
-	return (lx_os_thread("wifi-ticks", ticker, NULL));
+	if (lx_os_thread("wifi-ticks", ticker, NULL) != 0) {
+		return (ENOMEM);
+	}
+	return (lx_tasklets_init());
 }

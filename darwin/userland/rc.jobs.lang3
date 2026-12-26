@@ -1,0 +1,14 @@
+# lang3: home screen after fix, then Language & Region > Add Language list
+/hakios/bin/oslog --boot &
+/hakios/bin/rwtouch wait 50 swipe 0.5 0.985 0.5 0.3 200 wait 5 tap 0.678 0.382
+/hakios/bin/rwtouch wait 20
+/hakios/bin/rwtouch button home wait 15
+echo lang3-home
+/hakios/bin/rwtouch wait 20
+/hakios/bin/rwtouch open com.apple.Preferences wait 15
+/hakios/bin/rwtouch tap 0.1 0.09 wait 2 tap 0.1 0.09 wait 2 tap 0.5 0.59 wait 4
+/hakios/bin/rwtouch swipe 0.5 0.82 0.5 0.15 350 wait 3
+/hakios/bin/rwtouch tap 0.5 0.525 wait 8
+/hakios/bin/rwtouch tap 0.2 0.274 wait 8
+echo lang3-languages
+/hakios/bin/rwtouch wait 600

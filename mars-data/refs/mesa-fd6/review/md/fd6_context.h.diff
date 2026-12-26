@@ -1,0 +1,21 @@
+--- /tmp/mesa-orig/mesa-26.2.5/src/gallium/drivers/freedreno/a6xx/fd6_context.h	2026-10-14 23:12:24
++++ mesa-26.2.5/src/gallium/drivers/freedreno/a6xx/fd6_context.h	2026-12-19 08:47:44
+@@ -67,6 +67,8 @@
+    set->bo = NULL;
+ }
+ 
++#define FD6_ZERO_UBO_SIZE 0x10000
++
+ struct fd6_context {
+    struct fd_context base;
+ 
+@@ -85,6 +87,9 @@
+     * functions.  See 'struct fd6_control'
+     */
+    struct fd_bo *control_mem;
++   struct fd_bo *zero_desc_mem;
++   /* HackiOS: what an unbound UBO slot points at (fd6_emit_ubos), FD6_ZERO_UBO_SIZE bytes */
++   struct fd_bo *zero_ubo_mem;
+    uint32_t seqno;
+ 
+    /* pre-baked stateobj for stream-out disable: */

@@ -93,6 +93,9 @@ struct hakios_sta_ops {
 	/* while a network is joined, every few seconds: how it is heard now, asked of the radio (it may sleep); true: the
 	 * signal or the rate changed since it was last asked. NULL: the radio cannot tell. */
 	bool (*quality)(void);
+	/* a dwell window on the radio for AWDL: listen (and send) across the social channels; takes as long as the
+	 * station thread stays on it, and returns when it yields or the services go away */
+	int (*awdl_listen)(unsigned frequency);
 	uint8_t address[6];
 };
 
@@ -110,6 +113,7 @@ enum hakios_sta_event {
 /* ---- the station side ---- */
 void     hakios_sta_attach(const struct hakios_sta_ops *ops);         /* NULL: it is going away (waits for a call under way) */
 void     hakios_sta_lost(int error);                                   /* the network joined is gone by itself */
+void     hakios_sta_awdl_wake(void);                                   /* awdl0 has services to advertise: dwell when idle */
 
 /* ---- who wants a network: each asks and returns; the outcome is an event. 0, or an errno ---- */
 bool     hakios_sta_present(void);

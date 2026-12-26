@@ -1,0 +1,16 @@
+# powertest: trigger power menu and drag slider to reproduce GPU texture ENOMEM
+/hakios/bin/oslog --boot &
+/hakios/bin/rwtouch wait 50 swipe 0.5 0.985 0.5 0.3 200 wait 5 tap 0.678 0.382
+/hakios/bin/rwtouch wait 15
+/hakios/bin/rwtouch open com.apple.mobilesafari wait 8
+/hakios/bin/rwtouch open com.apple.mobileslideshow wait 8
+/hakios/bin/rwtouch open com.apple.Maps wait 8
+/hakios/bin/rwtouch swipe 0.5 0.99 0.5 0.5 250 wait 5
+/hakios/bin/rwtouch button lock 1500 wait 4
+/hakios/bin/rwtouch notify powermenu wait 2
+/hakios/bin/rwtouch drag 0.28 0.169 0.75 0.169 1500 0 100
+/hakios/bin/rwtouch drag 0.75 0.169 0.28 0.169 1500 0 100
+/hakios/bin/rwtouch drag 0.28 0.169 0.75 0.169 1500 0 100
+/hakios/bin/rwtouch drag 0.75 0.169 0.28 0.169 1500 0 100
+/hakios/bin/rwtouch notify powertest-done wait 3
+/hakios/bin/rwtouch wait 600

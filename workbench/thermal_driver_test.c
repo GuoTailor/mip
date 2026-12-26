@@ -128,6 +128,7 @@ hakios_test_wr(vm_offset_t a, uint32_t v)
 vm_offset_t ml_io_map(vm_offset_t phys, vm_size_t size __unused) { return phys; }
 void hakios_backlight_set_cap(uint32_t level) { cap = level; }
 uint32_t hakios_adreno_core_mhz(void) { return 550; }
+int hakios_battery_temperature(void) { return -273; }
 
 void
 hakios_tl(const char *format, ...)
@@ -758,6 +759,33 @@ quiesce_when_cool(void)
 	CHECK(writes == 0 && !logged("at the run's end"), "%u writes: %s", writes, log_text);
 }
 
+/* with the load governor on (cpufreq=1 cpu_gov!=0), the rows may already be lowered when the limiter starts: the
+ * cap must still be the table's top row, not that lowered row, and only heat brings it down */
+static void
+cap_under_load_governor(void)
+{
+	phone(500);
+	perf[0] = perf[1] = 0;                  /* the governor lowered the small and big groups before this */
+	perf[2] = ROWS - 1;
+	boot_args = "thermal=2 cpufreq=1 cpu_gov=1 th_period_ms=100";
+	hakios_thermal_init();
+	CHECK(logged("the load governor stays under the cap"), "said: %s", log_text);
+	CHECK(get("most") == 5, "the cap spans the table's top row, not the lowered row: %u", get("most"));
+	CHECK(hakios_thermal_cap_row(0) == ROWS - 1 && hakios_thermal_cap_row(1) == ROWS - 1 &&
+	    hakios_thermal_cap_row(2) == ROWS - 1, "cool: the caps are the top rows: %u %u %u", hakios_thermal_cap_row(0),
+	    hakios_thermal_cap_row(1), hakios_thermal_cap_row(2));
+	CHECK(writes == 0, "the limiter does not write the rows itself: %u", writes);
+	phone(720);
+	WAIT_FOR(hakios_thermal_cap_row(0) < ROWS - 1, 2000);
+	CHECK(hakios_thermal_cap_row(0) < ROWS - 1 && hakios_thermal_cap_row(1) < ROWS - 1, "hot: the caps come down: %u %u",
+	    hakios_thermal_cap_row(0), hakios_thermal_cap_row(1));
+	phone(500);
+	WAIT_FOR(hakios_thermal_cap_row(0) == ROWS - 1 && hakios_thermal_cap_row(1) == ROWS - 1, 3000);
+	CHECK(hakios_thermal_cap_row(0) == ROWS - 1 && hakios_thermal_cap_row(1) == ROWS - 1, "cool again: the caps are the top rows");
+	hakios_thermal_quiesce();
+	CHECK(hakios_thermal_cap_row(0) == UINT32_MAX, "at the end the caps are cleared: %u", hakios_thermal_cap_row(0));
+}
+
 int
 main(int argc, char **argv)
 {
@@ -771,6 +799,7 @@ main(int argc, char **argv)
 		{ "slowest_period", slowest_period }, { "too_short_a_period", too_short_a_period }, { "scmi_heat_and_cool", scmi_heat_and_cool }, { "scmi_refused", scmi_refused }, { "scmi_refused_at_critical", scmi_refused_at_critical },
 		{ "said_every_tenth_look", said_every_tenth_look }, { "below_freezing_said", below_freezing_said }, { "step_for_the_gpu", step_for_the_gpu },
 		{ "scmi_without_levels", scmi_without_levels }, { "quiesce_when_cool", quiesce_when_cool },
+		{ "cap_under_load_governor", cap_under_load_governor },
 	};
 
 	if (argc < 2) {

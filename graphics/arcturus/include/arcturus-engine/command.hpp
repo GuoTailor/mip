@@ -62,6 +62,10 @@ private:
 };
 
 std::shared_ptr<Buffer> newBuffer(Gpu& gpu, uint64_t length, std::string* why, bool zero = true);
+// The caller's own memory (ADDRESS, LENGTH bytes) as a Buffer, no copy: the kernel wires those pages into the GPU
+// (kHakiosHost) and the Buffer's contents() is ADDRESS; its length is LENGTH. nullptr with *why when the address is
+// not on a 4 KB page or the kernel refuses the pages.
+std::shared_ptr<Buffer> newHostBuffer(Gpu& gpu, void* address, uint64_t length, std::string* why);
 // the live Buffer whose memory holds GPU address ADDRESS, and *OFFSET its offset in it; nullptr when none does. An
 // argument buffer names a buffer member by the address it was encoded with (setBuffer:offset:atIndex:, or the
 // gpuAddress an application writes itself), and this is how the draw finds the Buffer to bind and keep.
@@ -171,7 +175,7 @@ public:
     // what each costs, beside what it was (a draw pass with its target's size and its draws, a copy, a clear, a
     // dispatch). Read once the buffer has completed. metal_fps names a frame's slowest passes with it.
     enum PassKind : uint32_t { kPassDraw = 0, kPassCopy = 1, kPassClear = 2, kPassDispatch = 3 };
-    struct PassTime { PassKind kind; uint32_t width, height, draws; double us; uint32_t tiles = 0; uint64_t tuneKey = 0; uint8_t attached = 0, touched = 0; uint32_t fetches = 0, barriers = 0; std::string sysmemWhy; };   // ATTACHED / TOUCHED: the colour attachments set, and those its draws wrote or read (a GMEM pass's)   // tiles 0: in sysmem; tuneKey: CommandQueue::preferGmem's
+    struct PassTime { PassKind kind; uint32_t width, height, draws; double us; double atUs = 0; uint32_t tiles = 0; uint64_t tuneKey = 0; uint8_t attached = 0, touched = 0; uint32_t fetches = 0, barriers = 0; std::string sysmemWhy; };   // ATTACHED / TOUCHED: the colour attachments set, and those its draws wrote or read (a GMEM pass's)   // tiles 0: in sysmem; tuneKey: CommandQueue::preferGmem's
     static constexpr uint32_t kMaxProfiled = 64;
     void setProfile(bool on) { profile_ = on; }
     // ...and each draw of a sysmem pass on its own, the first kMaxProfiledDraws: a wait for idle before it and after it,
@@ -237,6 +241,8 @@ public:
     // against 0.13.
     void setGmemMinDraws(uint32_t draws) { gmemMinDraws_ = draws; }
     void setGmemMaxTiles(uint32_t tiles) { gmemMaxTiles_ = tiles; }
+    // render::Options::gmemTileWfi for this buffer's GMEM passes (boot-arg metal_tile_wfi=0 turns it off)
+    void setTileWfi(bool on) { tileWfi_ = on; }
     // what a pass weighs against that bar: its draws, and kFetchWeight more for each that reads its attachments -- in
     // sysmem each such draw waits for the colour cache's flush and reads the target from memory (render::encodeInPass's
     // barrier), in GMEM it reads the tile. CoreAnimation's paths, path_blit cut to its mask (ca_paths.h), left 47 draws
@@ -285,6 +291,7 @@ private:
     uint32_t gmemMinDraws_ = 0;
     uint32_t gmemMaxTiles_ = 0;
     bool gmemBinning_ = false;
+    bool tileWfi_ = true;
     bool nullFsTextures_ = false;
     uint32_t gmemClears_ = 0, gmemClearWords_[kMaxColorOutputs][4] = {};   // (draw's, for the pass it opens)
     std::string gmemWhy_;

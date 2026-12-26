@@ -1,0 +1,17 @@
+--- a/sys/compat/linuxkpi/common/include/linux/io.h
++++ b/sys/compat/linuxkpi/common/include/linux/io.h
+@@ -441,8 +441,11 @@
+ void iounmap(void *addr);
+ 
+-#define	memset_io(a, b, c)	memset((a), (b), (c))
+-#define	memcpy_fromio(a, b, c)	memcpy((a), (b), (c))
+-#define	memcpy_toio(a, b, c)	memcpy((a), (b), (c))
++void lx_memset_io(volatile void *addr, int value, size_t count);
++void lx_memcpy_fromio(void *dst, const volatile void *src, size_t count);
++void lx_memcpy_toio(volatile void *dst, const void *src, size_t count);
++#define	memset_io(a, b, c)	lx_memset_io((a), (b), (c))
++#define	memcpy_fromio(a, b, c)	lx_memcpy_fromio((a), (b), (c))
++#define	memcpy_toio(a, b, c)	lx_memcpy_toio((a), (b), (c))
+
+ static inline void
+ __iowrite32_copy(void *to, const void *from, size_t count)

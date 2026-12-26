@@ -1,0 +1,7 @@
+# cc wait check: unlock, dismiss alert, open Control Center, screenshot at +5 s and +35 s while it stays open
+/hakios/bin/rwtouch wait 45 swipe 0.5 0.985 0.5 0.3 200 wait 5 tap 0.678 0.382 wait 35
+/hakios/bin/rwtouch swipe 0.92 0.01 0.92 0.45 250 wait 5
+echo cc-early
+/hakios/bin/rwtouch wait 30
+echo cc-late
+/hakios/bin/rwtouch wait 3600

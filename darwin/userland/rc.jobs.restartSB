@@ -1,0 +1,9 @@
+# restart SpringBoard after first unlock (a fresh data volume starts with the home screen layout on first boot only)
+/hakios/bin/rwtouch wait 45 swipe 0.5 0.985 0.5 0.3 200 wait 5 tap 0.678 0.382 wait 35
+/hakios/bin/rwtouch kill SpringBoard
+/hakios/bin/rwtouch wait 35
+echo sb-restarted
+/hakios/bin/rwtouch swipe 0.5 0.985 0.5 0.3 200 wait 3
+/hakios/bin/rwtouch swipe 0.92 0.01 0.92 0.45 250 wait 8
+echo cc-restart
+/hakios/bin/rwtouch wait 3600

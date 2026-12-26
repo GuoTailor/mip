@@ -1,0 +1,14 @@
+--- /tmp/mesa-orig/mesa-26.2.5/src/freedreno/ir3/ir3_alias.c	2026-10-14 23:12:24
++++ mesa-26.2.5/src/freedreno/ir3/ir3_alias.c	2026-12-19 08:47:44
+@@ -677,8 +677,9 @@
+       unsigned rt = output->slot - FRAG_RESULT_DATA0;
+ 
+       foreach_src_n (comp_src, comp, src_instr) {
+-         if (!(comp_src->flags & (IR3_REG_IMMED | IR3_REG_CONST))) {
+-            /* Only const and immediate values can be aliased. */
++         if (!(comp_src->flags & (IR3_REG_IMMED | IR3_REG_CONST)) ||
++             (comp_src->flags & IR3_REG_RELATIV)) {
++            /* Only (non-relative) const and immediate values can be aliased. */
+             continue;
+          }
+ 

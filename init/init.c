@@ -218,14 +218,31 @@ flash_root(const char *dev)
 
 			printf("  its image id: %s\n", first_line("/flash/System/Library/CoreServices/HakiosImageID", id, sizeof(id)) ? id : "none (older than image ids)");
 		}
-		ok = sysctlbyname("kern.hakios_switch_root", NULL, NULL, "/flash private/preboot", 22) == 0;
-		if (!ok) {
-			printf("  switching the root: %s\n", strerror(errno));
-		}
-		check(ok, "the system image is the root, the RAM part of the boot on /private/preboot");
-		if (ok) {
-			chdir("/");
-			check(bind_dir("/private/preboot/hakios", "/hakios"), "this image back on /hakios");
+		/*
+		 * The image's own /private/preboot carries what SpringBoard reads from there: the secure
+		 * indicators' assets at private/preboot/Cryptexes/ExclaveOS (on a phone cryptexes mounted on
+		 * the flashboot volume; here they travel in the system image itself). Mounting the old root
+		 * on private/preboot hid the image's own directory, and SpringBoard threw
+		 * CASecureIndicatorLayerInvalidName, "Invalid indicator name Camera". The old root goes to a
+		 * synthetic /private/flashboot instead, leaving the image's /private/preboot in view.
+		 */
+		{
+			const char *out = synthetic_dir("/flash/private/flashboot") ? "private/flashboot" : "private/preboot";
+			char arg[64], from[128];
+			const char *s = join("/flash ", out, "");
+
+			strcpy(arg, s);
+			ok = sysctlbyname("kern.hakios_switch_root", NULL, NULL, arg, strlen(arg) + 1) == 0;
+			if (!ok) {
+				printf("  switching the root: %s\n", strerror(errno));
+			}
+			check(ok, "the system image is the root, the RAM part of the boot on /private/preboot");
+			if (ok) {
+				chdir("/");
+				s = join("/", out, "/hakios");
+				strcpy(from, s);
+				check(bind_dir(from, "/hakios"), "this image back on /hakios");
+			}
 		}
 		return;
 	}
@@ -1048,14 +1065,14 @@ static int host_rtc_offset_known;
 
 /*
  * var_apfs=1: /private/var is the data volume on the flash, as on a phone -- an APFS volume in darwin from block
- * 3145728 to its end (the kernel's /dev/ufs_darwin_var, board/ufs.c), written by the kernel itself
+ * 3145728 to its end (the kernel's /dev/ufs_darwin_data, board/ufs.c), written by the kernel itself
  * (fs/apfs/apfs_rw.c) and committed as it goes, instead of a memory filesystem packed into the store and
  * unpacked again (var_store). The first time, that stretch is no container yet: it gets the empty one this image
  * carries (/etc/var-apfs.tmpl, tools/apfs/mkvarapfs.py: the 79 blocks mkapfs writes), and then the store's
  * last archive is moved into it (restore_var). A volume that does not mount leaves the memory filesystem, as before.
  */
-#define VAR_APFS_DEV    "/dev/ufs_darwin_var"
-#define VAR_APFS_RAW    "/dev/rufs_darwin_var"
+#define VAR_APFS_DEV    "/dev/ufs_darwin_data"
+#define VAR_APFS_RAW    "/dev/rufs_darwin_data"
 #define VAR_APFS_MOVED  "/private/var/.hakios-var-moved"
 #define MG_CACHE        "/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache/Library/Caches/" \
                         "com.apple.MobileGestalt.plist"

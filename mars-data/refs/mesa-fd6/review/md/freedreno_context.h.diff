@@ -1,0 +1,51 @@
+--- /tmp/mesa-orig/mesa-26.2.5/src/gallium/drivers/freedreno/freedreno_context.h	2026-10-14 23:12:24
++++ mesa-26.2.5/src/gallium/drivers/freedreno/freedreno_context.h	2026-12-19 20:57:20
+@@ -38,6 +38,7 @@
+    struct pipe_sampler_view *textures[PIPE_MAX_SAMPLERS];
+    unsigned num_textures;
+    unsigned valid_textures;
++   unsigned active_slots;
+    struct pipe_sampler_state *samplers[PIPE_MAX_SAMPLERS];
+    unsigned num_samplers;
+    unsigned valid_samplers;
+@@ -358,6 +359,18 @@
+     */
+    struct pipe_fence_handle *last_fence dt;
+ 
++   /* HackiOS diagnostic probe (ring-history family, rebase-26 patch
++    * 0027): emission-section depth, raised by the fd6_emit_section guard
++    * on entering draw_vbos or fd6_emit_3d_state and dropped on the way
++    * out.  fd_batch_flush reads it: entering a flush with the depth
++    * nonzero means the batch under construction is being flushed from
++    * inside the emission that is still writing it.  Left unannotated
++    * rather than dt because the probe reading it, fd_batch_flush, is not
++    * a driver-thread-only entry point, and because the air frontend's
++    * rwa_lock already serializes every writer and reader of it.
++    */
++   unsigned emit_depth;
++
+    /*
+     * Counter to keep track of batch's most recent update.  Ie. the batch with
+     * the higher update count is the one that has been drawn/etc to the most
+@@ -438,7 +451,7 @@
+     * In particular, these are driver internal buffers which do not
+     * participate in batch resource tracking.
+     */
+-   struct fd_bo *private_bos[3];
++   struct fd_bo *private_bos[4];   /* HackiOS: a6xx adds zero_ubo_mem as a fourth */
+    unsigned num_private_bos;
+ 
+    /* Maps generic gallium oriented fd_dirty_3d_state bits to generation
+@@ -658,8 +671,10 @@
+    ctx->gen_dirty |= ctx->gen_dirty_map[ffs(dirty) - 1];
+    ctx->dirty |= dirty;
+ 
+-   /* These are still not handled at bind time: */
+-   if (dirty & (FD_DIRTY_FRAMEBUFFER | FD_DIRTY_QUERY | FD_DIRTY_ZSA))
++   /* These are still not handled at bind time (HackiOS: the blend state too, whose colour write
++    * masks decide which attachments a batch stores, freedreno_draw.c):
++    */
++   if (dirty & (FD_DIRTY_FRAMEBUFFER | FD_DIRTY_QUERY | FD_DIRTY_ZSA | FD_DIRTY_BLEND))
+       ctx->dirty_resource |= dirty;
+ }
+ 

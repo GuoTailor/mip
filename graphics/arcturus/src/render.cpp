@@ -531,11 +531,34 @@ struct ClearWords {
 
 uint32_t channelsOf(const FormatInfo& f) {
     switch (f.fmt6) {
-    case FMT6_8_UNORM: case FMT6_16_FLOAT: case FMT6_32_UINT: case FMT6_32_FLOAT: case FMT6_16_UNORM: case FMT6_16_UINT: case FMT6_16_SINT: return 1;
-    case FMT6_8_8_UNORM: case FMT6_16_16_FLOAT: case FMT6_32_32_FLOAT: return 2;
-    case FMT6_5_6_5_UNORM: case FMT6_11_11_10_FLOAT: return 3;
+    case FMT6_8_UNORM: case FMT6_8_SNORM: case FMT6_8_UINT: case FMT6_8_SINT:
+    case FMT6_16_FLOAT: case FMT6_16_UNORM: case FMT6_16_SNORM: case FMT6_16_UINT: case FMT6_16_SINT:
+    case FMT6_32_UINT: case FMT6_32_SINT: case FMT6_32_FLOAT: return 1;
+    case FMT6_8_8_UNORM: case FMT6_8_8_SNORM: case FMT6_8_8_UINT: case FMT6_8_8_SINT:
+    case FMT6_16_16_FLOAT: case FMT6_16_16_UNORM: case FMT6_16_16_SNORM: case FMT6_16_16_UINT: case FMT6_16_16_SINT:
+    case FMT6_32_32_UINT: case FMT6_32_32_SINT: case FMT6_32_32_FLOAT: return 2;
+    case FMT6_5_6_5_UNORM: case FMT6_11_11_10_FLOAT: case FMT6_8_8_8_UNORM:
+    case FMT6_16_16_16_UNORM: case FMT6_16_16_16_SNORM: case FMT6_16_16_16_FLOAT: case FMT6_16_16_16_UINT: case FMT6_16_16_16_SINT:
+    case FMT6_32_32_32_UINT: case FMT6_32_32_32_SINT: case FMT6_32_32_32_FLOAT: return 3;
     default: return 4;
     }
+}
+
+// The 16-bit normalized channels clear as R2D_FLOAT32: turnip quantizes the float to the channel's bits and stores
+// that float's bits (r2d_clear_value's R2D_FLOAT32 && ch->normalized branch).
+uint32_t unorm16AsFloatBits(double v) {
+    const double c = v > 0.0 ? (v < 1.0 ? v : 1.0) : 0.0;
+    const uint32_t q = uint32_t(std::nearbyint(c * 65535.0));
+    return fui(float(q) / 65535.0f);
+}
+uint32_t snorm16AsFloatBits(double v) {
+    const double c = v > -1.0 ? (v < 1.0 ? v : 1.0) : -1.0;
+    const int32_t q = int32_t(std::nearbyint(c * 32767.0));
+    return fui(float(q) / 32767.0f);
+}
+
+bool wholeIn(double c, double lo, double hi) {
+    return c >= lo && c <= hi && c == std::floor(c);
 }
 
 bool clearWords(const FormatInfo& f, const double colour[4], ClearWords* out, std::string* why) {
@@ -554,11 +577,20 @@ bool clearWords(const FormatInfo& f, const double colour[4], ClearWords* out, st
         return true;
     // (5- and 6-bit channels go through the 2D engine's 8-bit unorm too: turnip's format_to_ifmt picks by the red
     // channel's size, 4, 5 and 8 alike, tu_clear_blit.cc:55-59)
-    case FMT6_8_UNORM: case FMT6_8_8_UNORM: case FMT6_8_8_8_8_UNORM: case FMT6_5_6_5_UNORM: case FMT6_5_5_5_1_UNORM:
+    case FMT6_8_UNORM: case FMT6_8_8_UNORM: case FMT6_8_8_8_UNORM: case FMT6_8_8_8_8_UNORM: case FMT6_5_6_5_UNORM: case FMT6_5_5_5_1_UNORM:
         out->ifmt = f.srgb ? R2D_UNORM8_SRGB : R2D_UNORM8;
         for (uint32_t i = 0; i < channels; i++) {
             const float linear = float(colour[i]);
             out->value[i] = unorm8Of(f.srgb && i < 3 ? linearToSrgb(linear) : linear);
+        }
+        return true;
+    // (snorm 8-bit is not a pure integer format: turnip clears it through R2D_UNORM8 with the signed value packed, as
+    // tu_pack_float32_for_snorm returns it truncated to the channel's bits)
+    case FMT6_8_SNORM: case FMT6_8_8_SNORM: case FMT6_8_8_8_8_SNORM:
+        out->ifmt = R2D_UNORM8;
+        for (uint32_t i = 0; i < channels; i++) {
+            const double c = colour[i] > -1.0 ? (colour[i] < 1.0 ? colour[i] : 1.0) : -1.0;
+            out->value[i] = uint32_t(int32_t(std::nearbyint(c * 127.0))) & 0xffu;
         }
         return true;
     // (11- and 10-bit float channels through 16-bit float too: turnip's format_to_ifmt picks by the red channel's size)
@@ -566,11 +598,55 @@ bool clearWords(const FormatInfo& f, const double colour[4], ClearWords* out, st
         out->ifmt = R2D_FLOAT16;
         for (uint32_t i = 0; i < channels; i++) out->value[i] = halfOf(float(colour[i]));
         return true;
+    case FMT6_16_UNORM: case FMT6_16_16_UNORM: case FMT6_16_16_16_16_UNORM:
+        out->ifmt = R2D_FLOAT32;
+        for (uint32_t i = 0; i < channels; i++) out->value[i] = unorm16AsFloatBits(colour[i]);
+        return true;
+    case FMT6_16_SNORM: case FMT6_16_16_SNORM: case FMT6_16_16_16_16_SNORM:
+        out->ifmt = R2D_FLOAT32;
+        for (uint32_t i = 0; i < channels; i++) out->value[i] = snorm16AsFloatBits(colour[i]);
+        return true;
     case FMT6_32_FLOAT: case FMT6_32_32_FLOAT: case FMT6_32_32_32_32_FLOAT:
         out->ifmt = R2D_FLOAT32;
         for (uint32_t i = 0; i < channels; i++) out->value[i] = fui(float(colour[i]));
         return true;
-    case FMT6_32_UINT: case FMT6_32_32_32_32_UINT:
+    case FMT6_8_UINT: case FMT6_8_8_UINT: case FMT6_8_8_8_8_UINT: case FMT6_8_8_8_UINT:
+        out->ifmt = R2D_INT8;
+        for (uint32_t i = 0; i < channels; i++) {
+            if (!wholeIn(colour[i], 0.0, 255.0)) {
+                return refuse(why, "a clear colour of " + std::to_string(colour[i]) + " in channel " + n(i) + " of " + f.name + ": an unsigned 8-bit integer target takes whole numbers 0 to 255");
+            }
+            out->value[i] = uint32_t(colour[i]);
+        }
+        return true;
+    case FMT6_8_SINT: case FMT6_8_8_SINT: case FMT6_8_8_8_SINT: case FMT6_8_8_8_8_SINT:
+        out->ifmt = R2D_INT8;
+        for (uint32_t i = 0; i < channels; i++) {
+            if (!wholeIn(colour[i], -128.0, 127.0)) {
+                return refuse(why, "a clear colour of " + std::to_string(colour[i]) + " in channel " + n(i) + " of " + f.name + ": a signed 8-bit integer target takes whole numbers -128 to 127");
+            }
+            out->value[i] = uint32_t(int32_t(colour[i]));
+        }
+        return true;
+    case FMT6_16_UINT: case FMT6_16_16_UINT: case FMT6_16_16_16_UINT: case FMT6_16_16_16_16_UINT:
+        out->ifmt = R2D_INT16;
+        for (uint32_t i = 0; i < channels; i++) {
+            if (!wholeIn(colour[i], 0.0, 65535.0)) {
+                return refuse(why, "a clear colour of " + std::to_string(colour[i]) + " in channel " + n(i) + " of " + f.name + ": an unsigned 16-bit integer target takes whole numbers 0 to 65535");
+            }
+            out->value[i] = uint32_t(colour[i]);
+        }
+        return true;
+    case FMT6_16_SINT: case FMT6_16_16_SINT: case FMT6_16_16_16_SINT: case FMT6_16_16_16_16_SINT:
+        out->ifmt = R2D_INT16;
+        for (uint32_t i = 0; i < channels; i++) {
+            if (!wholeIn(colour[i], -32768.0, 32767.0)) {
+                return refuse(why, "a clear colour of " + std::to_string(colour[i]) + " in channel " + n(i) + " of " + f.name + ": a signed 16-bit integer target takes whole numbers -32768 to 32767");
+            }
+            out->value[i] = uint32_t(int32_t(colour[i]));
+        }
+        return true;
+    case FMT6_32_UINT: case FMT6_32_32_UINT: case FMT6_32_32_32_UINT: case FMT6_32_32_32_32_UINT:
         out->ifmt = R2D_INT32;
         for (uint32_t i = 0; i < channels; i++) {
             const double c = colour[i];
@@ -578,6 +654,16 @@ bool clearWords(const FormatInfo& f, const double colour[4], ClearWords* out, st
                 return refuse(why, "a clear colour of " + std::to_string(c) + " in channel " + n(i) + " of " + f.name + ": an integer target takes whole numbers 0 to 4294967295");
             }
             out->value[i] = uint32_t(c);
+        }
+        return true;
+    case FMT6_32_SINT: case FMT6_32_32_SINT: case FMT6_32_32_32_SINT: case FMT6_32_32_32_32_SINT:
+        out->ifmt = R2D_INT32;
+        for (uint32_t i = 0; i < channels; i++) {
+            const double c = colour[i];
+            if (c < -2147483648.0 || c > 2147483647.0 || c != std::floor(c)) {
+                return refuse(why, "a clear colour of " + std::to_string(c) + " in channel " + n(i) + " of " + f.name + ": a signed integer target takes whole numbers -2147483648 to 2147483647");
+            }
+            out->value[i] = uint32_t(int32_t(c));
         }
         return true;
     default:
@@ -2406,12 +2492,24 @@ bool gmemPlan(const RenderPass& pass, GmemPlan* plan, std::string* why, uint32_t
     // (the depth's 4 bytes a sample and the stencil's 1, after the colours, shared out by bytes as they are)
     const uint32_t depthBpp = pass.depth != nullptr ? 4 * S : 0, stencilBpp = pass.stencil != nullptr ? S : 0;
     bytes += depthBpp + stencilBpp;
-    // GMEM below the colour cache in shares by bytes a pixel, each 16 KiB aligned (bins of whole 32 x 16 granules fit
-    // their share whatever the bins' shape), among the likely attachments; an unlikely one has none (its base 0, inside
-    // the bins: a stray write there would show, not hang the colour cache above them)
+    // GMEM below the colour cache in shares a whole number of the hardware's gmem_align blocks (8 tiles of
+    // kTileAlignW x kTileAlignH: 12 KiB on this chip), among the likely attachments, as turnip's
+    // tu_render_pass_gmem_config lays them out: the blocks shared by bytes a pixel, each share rounded down to a
+    // multiple of MAX(1, cpp >> 3) blocks. Every attachment's base and room are block multiples; an unlikely one has no
+    // share (its base 0, inside the bins: a stray write there would show, not hang the colour cache above them)
     GmemPlan p;
     p.samples = S;
-    uint32_t before = 0;
+    constexpr uint32_t gmemAlign = 8 * kTileAlignW * kTileAlignH;
+    uint32_t blocks = kGmemCcuColorOffset / gmemAlign, cppTotal = bytes, offset = 0;
+    auto share = [&](uint32_t bpp, uint32_t* base, uint32_t* room) {
+        const uint32_t align = std::max(1u, bpp >> 3);
+        const uint32_t n = std::min(blocks, std::max((blocks * bpp / cppTotal) & ~(align - 1), align));
+        *base = offset;
+        *room = n * gmemAlign;
+        offset += n * gmemAlign;
+        blocks -= n;
+        cppTotal -= bpp;
+    };
     for (uint32_t i = 0; i < kMaxColorOutputs; i++) {
         const Attachment a = attachmentOf(pass, i);
         if (a.texture == nullptr) continue;
@@ -2420,21 +2518,15 @@ bool gmemPlan(const RenderPass& pass, GmemPlan* plan, std::string* why, uint32_t
             p.unplanned |= 1u << i;
             continue;
         }
-        p.base[i] = uint32_t(uint64_t(kGmemCcuColorOffset) * before / bytes) & ~0x3fffu;
-        before += p.bpp[i];
-        p.room[i] = (uint32_t(uint64_t(kGmemCcuColorOffset) * before / bytes) & ~0x3fffu) - p.base[i];
+        share(p.bpp[i], &p.base[i], &p.room[i]);
     }
     if (depthBpp != 0) {
         p.depthBpp = depthBpp;
-        p.depthBase = uint32_t(uint64_t(kGmemCcuColorOffset) * before / bytes) & ~0x3fffu;
-        before += depthBpp;
-        p.depthRoom = (uint32_t(uint64_t(kGmemCcuColorOffset) * before / bytes) & ~0x3fffu) - p.depthBase;
+        share(depthBpp, &p.depthBase, &p.depthRoom);
     }
     if (stencilBpp != 0) {
         p.stencilBpp = stencilBpp;
-        p.stencilBase = uint32_t(uint64_t(kGmemCcuColorOffset) * before / bytes) & ~0x3fffu;
-        before += stencilBpp;
-        p.stencilRoom = (uint32_t(uint64_t(kGmemCcuColorOffset) * before / bytes) & ~0x3fffu) - p.stencilBase;
+        share(stencilBpp, &p.stencilBase, &p.stencilRoom);
     }
     const uint32_t whole[4] = {0, 0, W - 1, H - 1};
     p.square = square;
@@ -2456,8 +2548,8 @@ static uint32_t binRows(const GmemPlan& p, uint32_t binW) {
 
 bool gmemTiles(GmemPlan* plan, const uint32_t area[4]) {
     GmemPlan p = *plan;
-    p.x0 = area[0] & ~(kTileAlignW - 1);
-    p.y0 = area[1] & ~(kTileAlignH - 1);
+    p.x0 = area[0] / kTileAlignW * kTileAlignW;    // (96 on the A660: not a power of two)
+    p.y0 = area[1] / kTileAlignH * kTileAlignH;
     const uint32_t w = area[2] + 1 - p.x0, h = area[3] + 1 - p.y0;
     // The bin width is fixed once a plan has one: a framebuffer fetch's descriptor holds it as its pitch (encodeInPass,
     // written before the area was known), and a tile laid out narrower read through it as sheared rows (the screen in
@@ -2665,7 +2757,17 @@ void encodeGmem(pm4::Stream& stream, const RenderPass& pass, const GmemPlan& pla
                 uint64_t table, const Options& o, uint32_t load, uint32_t store, bool fetch, uint32_t clear, const uint32_t (*clearWords)[4], uint64_t vsc,
                 uint32_t resolve) {
     const auto [W, H] = windowOf(pass);
-    // the colour cache out of the tiles' way (it is not pipelined: after a WFI, as the sysmem value is written)
+    // the colour cache out of the tiles' way (it is not pipelined: after a WFI, as the sysmem value is written). The
+    // CCUs are cleaned and invalidated first as turnip's tu_emit_cache_flush_ccu(GMEM) does: a line still held and
+    // tagged from a sysmem pass is written back once the cache moves to GMEM's end, into a bin (dots of the old content
+    // in the tiles' pixels)
+    stream.waitForIdle();
+    eventTimestamp(stream, PC_CCU_FLUSH_COLOR_TS, table + kTableGmemCcuFlushAt, kGmemCcuFlushValue, false);
+    waitForWord(stream, table + kTableGmemCcuFlushAt, kGmemCcuFlushValue);
+    eventTimestamp(stream, PC_CCU_FLUSH_DEPTH_TS, table + kTableGmemCcuDepthFlushAt, kGmemCcuDepthFlushValue, false);
+    waitForWord(stream, table + kTableGmemCcuDepthFlushAt, kGmemCcuDepthFlushValue);
+    event(stream, PC_CCU_INVALIDATE_COLOR);
+    event(stream, PC_CCU_INVALIDATE_DEPTH);
     stream.waitForIdle();
     reg(stream, REG_A6XX_RB_CCU_CNTL, rbCcuCntlGmem());
     // the event blit's state common to every load and store (event_blit_setup): over the render area in granules
@@ -2928,6 +3030,11 @@ void encodeGmem(pm4::Stream& stream, const RenderPass& pass, const GmemPlan& pla
     // for as the tail waits for its flushes; then the CCU back where every other pass here expects it
     eventTimestamp(stream, PC_CCU_RESOLVE_TS, table + kTableBlitFlushAt, kBlitFlushValue, false);
     waitForWord(stream, table + kTableBlitFlushAt, kBlitFlushValue);
+    stream.waitForIdle();
+    // the CCU invalidated as RB_CCU_CNTL leaves the GMEM layout (tu_emit_cache_flush_ccu(SYSMEM) from GMEM): its lines'
+    // tags belong to the bins now, not to the sysmem addresses the cache is about to describe again
+    event(stream, PC_CCU_INVALIDATE_COLOR);
+    event(stream, PC_CCU_INVALIDATE_DEPTH);
     stream.waitForIdle();
     reg(stream, REG_A6XX_RB_CCU_CNTL, rbCcuCntlSysmem() | (o.ccuConcurrentResolve ? A6XX_RB_CCU_CNTL_CONCURRENT_RESOLVE : 0u));
     crumb(0x999);
@@ -4539,6 +4646,7 @@ void CommandBuffer::closePass(bool flushCache) {
         render::Options tileOptions = open_->options;
         if (gmemOff_ & kGmemUncondLoadStore) tileOptions.gmemCondLoadStore = false;
         if (gmemOff_ & kGmemUncondDraws) tileOptions.gmemCondDraws = false;
+        tileOptions.gmemTileWfi = tileWfi_;
         tileOptions.gmemGrouped = open_->grouped;
         if (gmemOff_ & kGmemGroupsNoCtrlReset) tileOptions.gmemGroupedNoCtrlReset = true;
         // (the draws as IB2s of whole packets that IB_SIZE's 20 bits can count: a pass of some thousands of draws is more

@@ -63,6 +63,8 @@ enum {
 	                                         * imu { } says: the phone's orientation (board/imu.c) */
 	HAKIOS_HAS_IMU_BMI160      = 1u << 20,  /* ... or a Bosch BMI160 there instead: the same imu { }, the same driver; a
 	                                         * board lists one of the two */
+	HAKIOS_HAS_TOUCH_ST        = 1u << 23,  /* an STMicroelectronics FTM5 on SPI, wired as touch { } says (board/stfts.c) */
+	HAKIOS_HAS_WIFI_WCN6855    = 1u << 24,  /* a WCN6855 (QCA6490) radio on PCIe 0, with host power/PHY/DMA bring-up (board/wifi_pcie.c) */
 	HAKIOS_HAS_TOUCH_FT5X06    = 1u << 21,  /* a FocalTech controller of the FT5x06 register family (FT5x06, FT5x46,
 	                                         * FT6x36 ...) on I2C, wired as touch-i2c { } says (board/ft5x06.c) */
 	HAKIOS_HAS_BLUETOOTH_WCN6750 = 1u << 22, /* a WCN6750's Bluetooth on serial engine 7 of the first QUP, BT_EN on pin 85,
@@ -135,6 +137,7 @@ struct hakios_board {
 		uint32_t gpu, gmu, gpucc, cx_misc, rscc, smmu, pdc;
 		uint32_t qfprom;                /* the fuses, where the speed and gaming bins are */
 		uint32_t tsens;                 /* the TSENS controller with the GPU's two sensors; 0: not read */
+		uint32_t zap_memory;            /* the reserved memory the zap shader is written into; 0: the first phones' */
 	} adreno;
 
 	/* the GPU (board: gpu { }) */
@@ -145,12 +148,13 @@ struct hakios_board {
 		uint32_t alt_bins[2];
 		uint32_t chip_id, gmem_bytes;
 		uint32_t primitive_fifo, hang_cycles, uche_cmdq_config;         /* register values; 0: left alone */
-		uint32_t speed_fuse, gaming_fuse;       /* where in the fuses the speed and gaming bins are */
+		uint32_t speed_fuse, gaming_fuse;       /* where in the fuses the speed and gaming bins are (gaming_fuse 0: none) */
+		uint8_t speed_fuse_bits;        /* bits of the speed bin starting at speed_fuse bit 5; 0: the two-byte SC7280 fuse */
 		uint32_t highest_bank_bit;
 		uint32_t gcc_debug_gpucc;       /* the GPU clock controller's place in GCC's debug multiplexer */
 		uint8_t zap_must_authenticate;  /* stop when TrustZone does not confirm the zap shader */
 		uint8_t speed_count, default_speed;     /* how many of speeds_khz; the one to run at, counted from 1 */
-		uint32_t speeds_khz[5], speed_levels[5];        /* the core clock's steps and their supply levels */
+		uint32_t speeds_khz[12], speed_levels[12];      /* the core clock's steps and their supply levels */
 	} gpu;
 
 	/* the PMICs' bus (soc: spmi { }): the blocks of the SPMI arbiter this system reads and writes through */
@@ -297,6 +301,7 @@ struct hakios_board {
 		uint32_t serial_engine, wrapper;
 		uint32_t clocks[3], clock_source, vote_register;
 		uint8_t votes[5], uart_pins[4], uart_function, sw_ctrl;
+		int16_t enable_gpio;            /* TLMM pin of BT_EN; -1: enable_ppid (PMIC GPIO) instead */
 		uint16_t enable_ppid;
 		uint8_t supply_count;
 		const char *supplies[8], *rf_clock;

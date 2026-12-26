@@ -1,0 +1,830 @@
+Darwin Kernel Version 25.6.0: Mon Oct 26 12:50:44 CST 2026; builder:xnu12377[xnu-12377.121.6-1-gaec10a9-dirty]/BUILD/obj/DEVELOPMENT_ARM64_BCM2837
+pmap_startup() init/release time: 31898 microsec
+vm_page_bootstrap: 383180 free pages, 10036 wired pages
+VM bootstrap: 60 maps, 256 entries and 64 nodes available
+Enable all vm_debug options with boot-arg vm_debug=1
+Maximum number of VM swap files: 5
+bufferhdr               : 0xfffffff1ce758000 - 0xfffffff1ceb4c000 (4048K)
+zones                   : 0xfffffff1ceb4c000 - 0xfffffff5ceb4c000 (16G)
+mb                      : 0xfffffff5ceb4c000 - 0xfffffff5d4b4c000 (96M)
+ipc_kernel_map          : 0xfffffff5d4b4c000 - 0xfffffff5d6b4c000 (32M)
+kmem_data_shared_range  : 0xfffffff5d6b4c000 - 0xfffffff74b270000 (5G)
+zone_meta               : 0xfffffff74b270000 - 0xfffffff74d430000 (33M)
+kmem_io                 : 0xfffffff74d430000 - 0xfffffff78d430000 (1024M)
+compressor              : 0xfffffff78d430000 - 0xfffffff8b5468000 (4736M)
+ipc_kernel_copy_map     : 0xfffffff8b5468000 - 0xfffffff8b5c68000 (8M)
+kmem_data_private_range : 0xfffffff8b5c68000 - 0xfffffffa2a38c000 (5G)
+kmem_ptr_range_0        : 0xfffffffa2a38c000 - 0xfffffffb9eab4000 (5G)
+bsd_pageable            : 0xfffffffb9eab4000 - 0xfffffffb9fcfc000 (18M)
+gIOKitPageableFixed     : 0xfffffffb9fcfc000 - 0xfffffffbffcfc000 (1536M)
+vm: "vm_compressor_mode" is 2
+Unable to find vm tag  for btlog
+zone_init: map VM    0xfffffff1ceb4c000:0xfffffff2684e4000 (2457M, 2457M usable)
+zone_init: map RO    0xfffffff2684e4000:0xfffffff29b820000 (819M, 819M usable)
+zone_init: map GEN0  0xfffffff29b820000:0xfffffff3351b8000 (2457M, 2457M usable)
+zone_init: map GEN1  0xfffffff3351b8000:0xfffffff3ceb50000 (2457M, 2457M usable)
+zone_init: map GEN2  0xfffffff3ceb50000:0xfffffff4684e8000 (2457M, 2457M usable)
+zone_init: map GEN3  0xfffffff4684e8000:0xfffffff501e80000 (2457M, 2457M usable)
+zone_init: map DATA  0xfffffff501e80000:0xfffffff5ceb4c000 (3276M, 3276M usable)
+zone_init: metadata  0xfffffff74b280000:0xfffffff74c280000 (16M)
+zone_init: metabits  0xfffffff74c280000:0xfffffff74d420000 (17M)
+zone_init: extra     0:0 (0B)
+VM bootstrap done: 58 maps, 232 entries and 60 nodes left
+standard timeslicing quantum is 10000 us
+standard background quantum is 2500 us
+OSLog stream configured: stream: 8192 bytes, cache: 2112 bytes
+OSLog stream verification: 0
+Log queues configured: slot count: 36, per-slot size: 32768, total size: 1179648
+Firehose configured: 16 chunks, 8 io pages
+Long logs support configured: size: 16384
+[trap_telemetry] trap_telemetry_init
+mig_table_max_displ = 90 mach_kobj_count = 381
+kdp_core zlib memory 0x8000
+Serial requested, consistent debug disabled or debug boot arg not present, configuring debugging over serial
+iBoot version: iBoot-8422.100.650
+iBoot Stage 2 version: 
+IONVRAM.cpp:start:1447 - ...
+IONVRAM.cpp:initImageFormat:1586 - NVRAM size is 8192 bytes
+IONVRAM.cpp:getNVRAMProperties:1340 - _bankSize=0x2000, _bankCount=0x2, _currentBank=0x1
+IONVRAMCHRPHandler.cpp:unserializeImage:487 - NVRAM : commonPartitionOffset - 0x30, commonPartitionSize - 0x1fd0, systemPartitionOffset - 0xffffffff, systemPartitionSize - 0
+IONVRAMCHRPHandler.cpp:unserializeVariables:584 - _commonSize 0x1fd0, _systemSize 0
+IONVRAM.cpp:handleEphDM:1373 - ephemeral-data-mode not supported
+minicrypto: CE caps: AES=1 PMULL=1 SHA1=1 SHA256=1 SHA512=0 RNDR=0
+minicrypto: registered (ARMv8/v9 CE: AES, PMULL, SHA256, SHA512, RNDR; DES/3DES ECB/CBC; per-CPU PRNG pool)
+vm: creating swapout thread
+vm: creating swapfile creation thread
+vm: creating swapfile GC thread
+lockdown_mode: lockdown mode in nvram is off
+calling mpo_policy_init for vnguard
+Security policy loaded: Guarded vnode policy (vnguard)
+calling mpo_policy_init for AMFI
+Security policy loaded: Apple Mobile File Integrity (stand-in) (AMFI)
+calling mpo_policy_init for Sandbox
+Security policy loaded: Seatbelt sandbox policy (stand-in) (Sandbox)
+No POST boot-arg set.
+IOServicePH::kIOMessageSystemCapabilityChange: will 0xf->0xf
+IOServicePH::systemPowerChange to 0x30
+IOServicePH::kIOMessageSystemCapabilityChange: did 0xf->0xf
+GenericARMPE: platform "D94AP"
+psci: method=smc version=1.1 cpu_suspend=0x3 (osi=1 ext_stateid=1) psci_idle=0 psci_cl5=0
+GenericARMCPU: cpu 0 (phys id 0x700) registered
+GenericARMCPU: cpu 1 (phys id 0x600) registered
+GenericARMCPU: cpu 2 (phys id 0x500) registered
+GenericARMCPU: cpu 3 (phys id 0x400) registered
+GenericARMPE: 4 of 4 processors are running
+Copyright (c) 1982, 1986, 1989, 1991, 1993
+	The Regents of the University of California. All rights reserved.
+
+MAC Framework successfully initialized
+MiniIOMobileFramebuffer: resting island black on the panel at 0,0, 0x0
+MiniIOMobileFramebuffer: display 1320x2868 on a panel of 1440x3200 (5760 bytes per row)
+using 7694 buffer headers and 5895 cluster IO buffer headers
+ktriage_register_subsystem_strings: set subsystem 8 strings
+mbinit: done [96 MB total pool size, (64/32) split]
+New aio workqueue implementation selected
+dlil_init: Waiting for all the create dlil kernel threads to get scheduled at least once.
+dlil_init: All the created dlil kernel threads have been scheduled at least once. Proceeding.
+ifnet_attach: All kernel threads created for interface lo0 have been scheduled at least once. Proceeding.
+skip attaching fsw to lo0 using legacy TX model
+Added memory device md0/rmd0 (01000000/0E000000) at FFFFFFF00C000000 for 0000000000400000
+Added memory device md1/rmd1 (01000001/0E000001) at FFFFFFF009A70000 for 0000000000400000
+BSD root: md0, major 1, minor 0
+spec_open : si_devbsdunit initialized to (0), throttle_mask is (0x0), isssd is (0)
+apfs: device 1,0: requests to it cost next to nothing (a disk in memory)
+apfs: 4 threads on a request of many pieces (3 helpers)
+apfs: volume 0 "Boot" of container 0 (at 0 MB): 2 files, 17 directories, 10 blocks of 4096 used
+devfs: ufs_splash: name slot allocation failed (Errno=17)
+ufs: no node for ufs_splash (the same name twice?)
+devfs: ufs_logdump: name slot allocation failed (Errno=17)
+ufs: no node for ufs_logdump (the same name twice?)
+AnnibaleDisk: published IOKit service 'disk0' (Size 60129542144 bytes)
+AnnibaleDisk: published AppleAPFSContainer 'disk1'
+MiniIOMobileFramebuffer: reserved 96 MB runtime recording buffer at 0x20a9d0000
+AnnibaleDisk: published volume 'disk1s1' (System, Role System)
+AnnibaleDisk: published volume 'disk1s2' (Data, Role Data)
+AnnibaleDisk: published volume 'disk1s3' (Preboot, Role Preboot)
+MiniAppleARMBacklight: brightness 5 to 6750, 5 to 400 nits, start 6750 (400.000 nits); calibration 5/140/400 nits, marketing table of 11
+ufs: created standard Apple /dev/disk* and /dev/rdisk* devfs nodes
+ufs: 119 partitions of the phone's storage as /dev/ufs_NAME and /dev/rufs_NAME, read only, through the loader's page at a1257000 and its 4096 KB buffer
+ufs: PMK8550 RTC read failed; retaining the platform clock
+ufs: darwin_var is an APFS container; darwin_nvram keeps NVRAM and the panic log
+AnnibaleNVRAM: 2 banks of 8192 bytes at the start of darwin_nvram
+IONVRAMCHRPHandler.cpp:findCurrentBank:884 - currentBank=0x1, gen=0x2
+daudio: initializing ADSP AudioReach & LPASS subsystem...
+daudio: stream 0x1001 configured for SMMU bypass: slot 8, context bank 74
+daudio: stream 0x1081 configured for SMMU bypass: slot 8, context bank 74
+daudio: stream 0x1061 configured for SMMU bypass: slot 8, context bank 74
+daudio: 64 KiB contiguous DMA buffer ready at PA 0xcf66f000 (DSP 0x1cf66f000)
+daudio: I2S1 TLMM pins GPIO121-124 configured for secondary MI2S (func 1)
+damp: hub_i2c0 (SDA GPIO64=1, SCL GPIO65=1, ldob15=0) bus_online=1
+damp: I2C bus scan (rst_deassert=0): none
+damp: configured default TFA986x profile (top 0x36 [5885 mOhm], bottom 0x34 [5827 mOhm])
+annibale-audio: sound goes to annibale-reach
+daudio: ADSP AudioReach initialization completed
+dmic: initializing LPASS DMIC / VA Macro / AudioReach microphone subsystem...
+daudio: feeder thread running, waiting for LPASS ADSP GPR channel...
+dmic: registered /dev/annibale-mic (major 20)
+iris: registering SM8750 Iris VPU v3.5 (/dev/annibale-iris)...
+dmic: capture feeder thread running
+iris: /dev/annibale-iris created successfully
+No POST boot-arg set.
+load_init_program: attempting to load /usr/appleinternal/sbin/launchd.development
+vm: initializing swap
+vm: starting swapout thread
+vm: starting swapfile creation thread
+vm: starting swapfile GC thread
+VM Swap Subsystem is ON
+Failed to open swap file 2
+low swap: failed to create swapfile
+load_init_program: attempting to load /sbin/launchd
+spec_open : si_devbsdunit initialized to (0), throttle_mask is (0x0), isssd is (0)
+apfs: device 1,1: requests to it cost next to nothing (a disk in memory)
+apfs: volume 0 "annibale" of container 0 (at 0 MB): 136 files, 25 directories, 656 blocks of 4096 used
+stage0: cannot bind /annibale/xpc: No such file or directory
+
+=== init: process 1, started as /annibale/sbin/init ===
+
+-- the iOS root volume on /dev/ufs_darwin as the root --
+spec_open : si_devbsdunit initialized to (0), throttle_mask is (0x0), isssd is (0)
+apfs: device 2,34: requests to it are worth putting together
+apfs: volume 0 "LuckG23G90.D94OS" of container 0 (at 0 MB): 215790 files, 231675 directories, 2208841 blocks of 4096 used
+[ ok ] mount the iOS volume read only
+[ ok ] prepare /annibale
+[ ok ] prepare /private/preboot
+[ ok ] /flash/System/Library/LaunchDaemons
+[ ok ] /flash/System/Library/NanoLaunchDaemons
+[ ok ] /flash/System/Library/LaunchAngels
+[ ok ] /flash/System/Library/xpc
+[ ok ] our audio HAL bundle in /System/Library/Audio/Plug-Ins/HAL
+[ ok ] our Metal driver bundle in /System/Library/Extensions
+  50 applications waiting to be installed, 50 of them in /Applications
+[ ok ] the first boot's applications in /Applications
+vfs_switch_root : shuffling mount points : /flash <-> / <-> private/preboot
+will preserve mountpoint across pivot: /dev
+skipping preserved mountpoint because not found or error: 2: System/Volumes/Preboot
+skipping preserved mountpoint because not found or error: 2: System/Volumes/Recovery
+skipping preserved mountpoint because not found or error: 2: System/Volumes/VM
+skipping preserved mountpoint because not found or error: 2: System/Volumes/Update
+skipping preserved mountpoint because not found or error: 2: System/Volumes/iSCPreboot
+skipping preserved mountpoint because not found or error: 2: System/Volumes/Hardware
+skipping preserved mountpoint because not found or error: 2: System/Volumes/xarts
+skipping preserved mountpoint because not found or error: 2: FactoryLogs
+skipping preserved mountpoint because not found or error: 2: System/Volumes/Diags
+vfs_switch_root : done shuffling mount points with error: 0
+annibale: /flash is the root now, the one before it on /private/preboot: 0
+[ ok ] the iOS volume is the root, the RAM part of the boot on /private/preboot
+vnode_create_internal: alias vnode (vid = 720878583) is in state of change (start) v_flags = 0x820 v_numoutput = 0
+vnode_create_internal: alias vnode (vid = 720878583), is in state of change (end) v_flags = 0x820 v_numoutput = 0
+apfs: device 2,34: requests to it are worth putting together
+apfs: volume "LuckG23G90.D94SystemCryptex" of container 1 of /dev/ufs_darwin grafted onto directory 48 of "Boot": inode numbers 0x1000000000000000 and 4692 after
+[ ok ] the OS cryptex (/dev/ufs_darwin,c=1) grafted on /private/preboot/Cryptexes/OS
+apfs: device 2,34: requests to it are worth putting together
+apfs: volume "AppCryptex" of container 2 of /dev/ufs_darwin grafted onto directory 47 of "Boot": inode numbers 0x2000000000000000 and 2137 after
+[ ok ] the App cryptex (/dev/ufs_darwin,c=2) grafted on /private/preboot/Cryptexes/App
+[ ok ] this image back on /annibale
+Darwin 25.6.0 iPhone17,2
+Darwin Kernel Version 25.6.0: Mon Oct 26 12:50:44 CST 2026; builder:xnu12377[xnu-12377.121.6-1-gaec10a9-dirty]/BUILD/obj/DEVELOPMENT_ARM64_BCM2837
+memory 6144 MB, page size 16384, 4 cpu
+
+[ ok ] sysctl: kernel identifies itself
+
+-- writable filesystem --
+spec_open : si_devbsdunit initialized to (0), throttle_mask is (0x0), isssd is (0)
+apfs: device 2,35: requests to it are worth putting together
+apfs: volume "Data" is writable: 8368895 blocks free
+apfs: volume 0 "Data" of container 0 (at 0 MB): 16 files, 150 directories, 31 blocks of 4096 used
+  mounted the APFS data volume on /private/var (/dev/disk1s2)
+[ ok ] mount the persistent data volume on /private/var
+  146 directories, 12 files
+[ ok ] create the directories of the data volume
+
+-- espresso weights --
+  nothing staged in /private/var/annibale-weights
+
+-- dynamic linking --
+apfs: pagein asks for 32768 bytes at a time (page size 16384)
+usertrap: hello_dyn[2] exception 2 code 0x1 0xd65f0fff: pc 0x1014cfd04 lr 0x101443150 sp 0x16ec676f0, shared cache slide 0x0
+usertrap:   called from 0x0
+Failed to send exception EXC_CORPSE_NOTIFY. error code: 5 for pid 2
+  /annibale/bin/hello_dyn was killed by signal 4
+[FAIL] run a program through dyld and the shared cache
+
+-- baseband firmware --
+usertrap: bbfw_extract[3] exception 2 code 0x1 0xd65f0fff: pc 0x10105fd04 lr 0x100fd3150 sp 0x16f5736c0, shared cache slide 0x0
+usertrap:   called from 0x0
+Failed to send exception EXC_CORPSE_NOTIFY. error code: 5 for pid 3
+[FAIL] the baseband firmware images on the data volume
+
+=== 19 checks, 2 failed ===
+init: library insertion: /annibale/lib/libannibale-sb26.dylib SpringBoard PosterBoard MercuryPosterExtension WidgetRenderer_Default SharingUIService Preferences lsd wifid;/annibale/lib/libannibale-vt.dylib videocodecd mediaserverd com.apple.WebKit.GPU video_decode_test video_player_test;/annibale/lib/libannibale-bb.dylib CommCenter
+init: up to 263168 vnodes
+
+=== /annibale/etc/rc ===
+
+$ exec /sbin/launchd.ios
+usertrap: launchd[1] exception 2 code 0x1 0xd65f0fff: pc 0x101587d04 lr 0x1014fb150 sp 0x16ed6f6b0, shared cache slide 0x0
+usertrap:   called from 0x0
+pid 1 exited -- exit reason namespace 2 subcode 0x4, description none
+coredump (launchd, pid 1): writing core to /private/var/cores/launchd.core
+coredump (launchd, pid 1): failed to open core dump file /private/var/cores/launchd.core: error 2
+coredump (launchd, pid 1): core dump failed: error 2
+
+Failed to generate core file for pid: 1: error 2, took 0.000 seconds
+
+PANIC (cpu 1) caller 0xfffffff007ce30cc:  initproc failed to start -- exit reason namespace 2 subcode 0x4 description: none
+ppaanniicc((ccppuu  11  ccaalllleerr  00xxffffffffffffff000077ccee3300cccc))::    iinniittpprroocc  ffaaiilleedd  ttoo  ssttaarrtt  ----  eexxiitt  rreeaassoonn  nnaammeessppaaccee  22  ssuubbccooddee  00xx44  ddeessccrriippttiioonn::  nnoonnee
+
+DDeebbuuggggeerr  mmeessssaaggee::  ppaanniicc
+
+DDeevviiccee::  DD9944AAPP
+
+HHaarrddwwaarree  MMooddeell::  iiPPhhoonnee1177,,22
+
+EECCIIDD::  0000000000441144EE44EE3300000011
+
+BBoooott  aarrggss::  ddeebbuugg==00xx88  hhvv__wwddtt__ppeett==11  uuffss__sshhaarreedd__ppaa==00xx0000000000000000aa11225577000000  ddeebbuugg==00xx1100ee  rroooottddeevv==mmdd00  rroooott__aappffss==uuffss__ddaarrwwiinn  llaauunncchhdd__uunnsseeccuurree__ccaacchhee==11  ccppuuss==44  bboooottccppuu==77  ddll__mmaaxx==11  uuffss==22  uuffss__nnaattiivvee==00  bboooott__ddeeffaauullttss==00  ffbbwwiiddtthh==11332200  ffbbhheeiigghhtt==22886688  ffbbppiittcchh==446600  ffbb__ddccss==00  ffbb__fflliipp==00  uusseerrttrraapp==11  aapppplloogg==11  aauuttoouunnlloocckk==11
+
+MMeemmoorryy  IIDD::  00xx00
+
+OOSS  rreelleeaassee  ttyyppee::  NNoott  sseett  yyeett
+
+OOSS  vveerrssiioonn::  NNoott  sseett  yyeett
+
+KKeerrnneell  vveerrssiioonn::  DDaarrwwiinn  KKeerrnneell  VVeerrssiioonn  2255..66..00::  MMoonn  OOcctt  2266  1122::5500::4444  CCSSTT  22002266;;  bbuuiillddeerr::xxnnuu1122337777[[xxnnuu--1122337777..112211..66--11--ggaaeecc1100aa99--ddiirrttyy]]//BBUUIILLDD//oobbjj//DDEEVVEELLOOPPMMEENNTT__AARRMM6644__BBCCMM22883377
+
+KKeerrnneell  UUUUIIDD::  CC7711FF0022BB33--22996655--33EECCCC--99339988--88991155883300446644CC44
+
+BBoooott  sseessssiioonn  UUUUIIDD::  66EE66FFBB22BB00--FF44CC99--4499BBCC--AA443366--0088DDAA00DD226611006611
+
+iiBBoooott  vveerrssiioonn::  iiBBoooott--88442222..110000..665500
+
+iiBBoooott  SSttaaggee  22  vveerrssiioonn::  
+
+sseeccuurree  bboooott??::  NNOO
+
+rroooottss  iinnssttaalllleedd::  00
+
+PPaanniicclloogg  vveerrssiioonn::  1155
+
+KKeerrnneell  tteexxtt  bbaassee::    00xxffffffffffffff000077000044000000
+
+mmaacchh__aabbssoolluuttee__ttiimmee::  00xx446611ee3399ccbb
+
+EEppoocchh  TTiimmee::                sseecc              uusseecc
+
+    BBoooott        ::  00xx55cc229955cc3300  00xx0000000000000000
+
+    SSlleeeepp      ::  00xx0000000000000000  00xx0000000000000000
+
+    WWaakkee        ::  00xx0000000000000000  00xx0000000000000000
+
+    CCaalleennddaarr::  00xx55cc229955cc3300  00xx00000044aa221199
+
+
+
+ZZoonnee  iinnffoo::
+
+    ZZoonnee  mmaapp::  00xxffffffffffffff11cceebb44cc000000  --  00xxffffffffffffff55cceebb44cc000000
+
+    ..  VVMM        ::  00xxffffffffffffff11cceebb44cc000000  --  00xxffffffffffffff22668844ee44000000
+
+    ..  RROO        ::  00xxffffffffffffff22668844ee44000000  --  00xxffffffffffffff2299bb882200000000
+
+    ..  GGEENN00    ::  00xxffffffffffffff2299bb882200000000  --  00xxffffffffffffff33335511bb88000000
+
+    ..  GGEENN11    ::  00xxffffffffffffff33335511bb88000000  --  00xxffffffffffffff33cceebb5500000000
+
+    ..  GGEENN22    ::  00xxffffffffffffff33cceebb5500000000  --  00xxffffffffffffff44668844ee88000000
+
+    ..  GGEENN33    ::  00xxffffffffffffff44668844ee88000000  --  00xxffffffffffffff550011ee8800000000
+
+    ..  DDAATTAA    ::  00xxffffffffffffff550011ee8800000000  --  00xxffffffffffffff55cceebb44cc000000
+
+    MMeettaaddaattaa::  00xxffffffffffffff7744bb228800000000  --  00xxffffffffffffff7744cc228800000000
+
+    BBiittmmaappss  ::  00xxffffffffffffff7744cc228800000000  --  00xxffffffffffffff7744dd442200000000
+
+    EExxttrraa      ::  00  --  00
+
+
+
+TTPPIIDDRRxx__EELLyy  ==  {{11::  00xxffffffffffffff33cceedd4455cc0000    00::  00xx00000000000000000000000000000011    00rroo::  00xx00000000000000000000000000000000  }}
+
+CCOORREE  00::  PPCC==00xxffffffffffffff000077555533ff0000,,  LLRR==00xxffffffffffffff000077555533eeffcc,,  FFPP==00xxffffffffffffffbb99ee99aa77ee9900
+
+CCOORREE  11  iiss  tthhee  oonnee  tthhaatt  ppaanniicckkeedd..  CChheecckk  tthhee  ffuullll  bbaacckkttrraaccee  ffoorr  ddeettaaiillss..
+
+CCOORREE  22::  PPCC==00xxffffffffffffff000077555533ff0000,,  LLRR==00xxffffffffffffff000077555533eeffcc,,  FFPP==00xxffffffffffffffbb99ee997777ee9900
+
+CCOORREE  33::  PPCC==00xxffffffffffffff000077555533ff0000,,  LLRR==00xxffffffffffffff000077555533eeffcc,,  FFPP==00xxffffffffffffffaa22aa559933ee9900
+
+CCoommpprreessssoorr  IInnffoo::  00%%  ooff  ccoommpprreesssseedd  ppaaggeess  lliimmiitt  ((OOKK))  aanndd  00%%  ooff  sseeggmmeennttss  lliimmiitt  ((OOKK))  wwiitthh  00  sswwaappffiilleess  aanndd  OOKK  sswwaapp  ssppaaccee
+
+PPaanniicckkeedd  ttaasskk  00xxffffffffffffff33335511aa3377dd88::  44  ppaaggeess,,  11  tthhrreeaaddss::  ppiidd  11::  llaauunncchhdd
+
+PPaanniicckkeedd  tthhrreeaadd::  00xxffffffffffffff33cceedd4455cc0000,,  bbaacckkttrraaccee::  00xxffffffffffffffbb99eeaa99ff116600,,  ttiidd::  220055
+
+				    llrr::  00xxffffffffffffff0000773344cc44bbcc    ffpp::  00xxffffffffffffffbb99eeaa99ff11ee00
+
+				    llrr::  00xxffffffffffffff0000775555eebb3388    ffpp::  00xxffffffffffffffbb99eeaa99ff220000
+
+				    llrr::  00xxffffffffffffff0000775544dd3322cc    ffpp::  00xxffffffffffffffbb99eeaa99ff225500
+
+				    llrr::  00xxffffffffffffff000077cccc2200aa88    ffpp::  00xxffffffffffffffbb99eeaa99ff336600
+
+				    llrr::  00xxffffffffffffff0000775544cc7722cc    ffpp::  00xxffffffffffffffbb99eeaa99ff337700
+
+				    llrr::  00xxffffffffffffff0000773344bb9955cc    ffpp::  00xxffffffffffffffbb99eeaa99ff884400
+
+				    llrr::  00xxffffffffffffff0000773344ccdd1188    ffpp::  00xxffffffffffffffbb99eeaa99ff99ff00
+
+				    llrr::  00xxffffffffffffff000077cc88eeff3300    ffpp::  00xxffffffffffffffbb99eeaa99ffaa1100
+
+				    llrr::  00xxffffffffffffff000077ccee3300cccc    ffpp::  00xxffffffffffffffbb99eeaa99ffaa7700
+
+				    llrr::  00xxffffffffffffff00007799883300bbcc    ffpp::  00xxffffffffffffffbb99eeaa99ffbbbb00
+
+				    llrr::  00xxffffffffffffff00007799882266bbcc    ffpp::  00xxffffffffffffffbb99eeaa99ffcc4400
+
+				    llrr::  00xxffffffffffffff0000779999ff77dd00    ffpp::  00xxffffffffffffffbb99eeaa99ffcc9900
+
+				    llrr::  00xxffffffffffffff0000779999ffbb0088    ffpp::  00xxffffffffffffffbb99eeaa99ffccdd00
+
+				    llrr::  00xxffffffffffffff00007733440011bbcc    ffpp::  00xxffffffffffffffbb99eeaa99ffdd2200
+
+				    llrr::  00xxffffffffffffff0000775544ccbb6688    ffpp::  00xxffffffffffffffbb99eeaa99ffdd3300
+
+				    llrr::  00xxffffffffffffff0000775544ccdd4400    ffpp::  00xxffffffffffffffbb99eeaa99ffdd5500
+
+				    llrr::  00xxffffffffffffff0000773344eebbee88    ffpp::  00xxffffffffffffffbb99eeaa99ffddaa00
+
+				    llrr::  00xxffffffffffffff000077cccc33338800    ffpp::  00xxffffffffffffffbb99eeaa99ffddbb00
+
+				    llrr::  00xxffffffffffffff0000775544dd338800    ffpp::  00xxffffffffffffffbb99eeaa99ffee0000
+
+				    llrr::  00xxffffffffffffff000077cccc2200aa88    ffpp::  00xxffffffffffffffbb99eeaa99ffff1100
+
+				    llrr::  00xxffffffffffffff0000775544cc7722cc    ffpp::  00xxffffffffffffffbb99eeaa99ffff2200
+
+				    llrr::  00xx00000000000000110011558877dd0044    ffpp::  00xx00000000000000000000000000000000
+
+
+
+CCPPUU  eevveenntt  hhiissttoorryy  @@  0000000000000000446611ee77445555::  ((CCPPDD  ccyycclleess::  00))
+
+  00000000000000004455aabbccffaa55::  CCPPUU__BBOOOOTT__RREEQQUUEESSTTEEDD  11
+
+  00000000000000004455aacc995555cc::  CCPPUU__AACCTTIIVVEE  11
+
+  00000000000000004455aacc99ee33aa::  CCPPUU__BBOOOOTT__RREEQQUUEESSTTEEDD  22
+
+  00000000000000004455aadd5555cc66::  CCPPUU__AACCTTIIVVEE  22
+
+  00000000000000004455aadd55ffbb55::  CCPPUU__BBOOOOTT__RREEQQUUEESSTTEEDD  33
+
+  00000000000000004455aaee2233bbee::  CCPPUU__AACCTTIIVVEE  33
+
+  0000000000000000446611ee225511ff::  PPLLAATTFFOORRMM__PPAANNIICC  00
+
+
+
+
+
+****  SSttaacckksshhoott  SSuucccceeeeddeedd  ****  BByytteess  TTrraacceedd  66993377  ((UUnnccoommpprreesssseedd  2200778844))  ****
+
+OOrriiggiinnaall  ppaanniicc  ssttrriinngg::
+
+ppaanniicc((ccppuu  11  ccaalllleerr  00xxffffffffffffff000077ccee3300cccc))::    iinniittpprroocc  ffaaiilleedd  ttoo  ssttaarrtt  ----  eexxiitt  rreeaassoonn  nnaammeessppaaccee  22  ssuubbccooddee  00xx44  ddeessccrriippttiioonn::  nnoonnee
+
+hhaannddsshhaakkee  ssttrruuccttuurree  nnoott  iinniittiiaalliizzeedd
+
+
+
+PPlleeaassee  ggoo  ttoo  hhttttppss::////ppaanniicc..aappppllee..ccoomm  ttoo  rreeppoorrtt  tthhiiss  ppaanniicc
+
+
+psci: cpu 1 ends the system: the return to the boot loader is the boot processor's to make
+
+--- kernel message buffer ---
+[   48.611340]:  vm_cache_geometry_colors: 16
+[   48.611349]: do_cacheid() - 131072 bytes Unknown cache (I:65536 D:65536 (separate)), 16-way assoc, 64 bytes/line
+[   48.611357]: [processor_init] processor 0 belongs to processor set 0 of type 0
+[   48.612039]: kprintf initialized
+[   48.612132]: initialize_screen: b=EA600000, w=000005A0, h=00000C80, r=00001680, d=00000000
+[   48.612181]: pe_arm_init_interrupts: args: 0xfffffff007e2ef60
+[   48.612189]: pe_arm_map_interrupt_controller: soc_phys:  0x400000
+[   48.612197]: pe_arm_map_interrupt_controller: failed to find the interrupt-controller.
+[   48.612207]: pe_arm_init_debug: failed to find cpu-debug-interface
+[   48.612300]: gic: v3, distributor 0xfffffff1cb614000, cpu 0's redistributor 0xfffffff1cb704000, virtual timer on PPI 27
+[   48.612322]: Darwin Kernel Version 25.6.0: Mon Oct 26 12:50:44 CST 2026; builder:xnu12377[xnu-12377.121.6-1-gaec10a9-dirty]/BUILD/obj/DEVELOPMENT_ARM64_BCM2837
+[   48.612343]: scale_setup: task_max=512 base=512 scale=2 max_mem_actual=6442450944
+[   48.648092]: pmap_startup() init/release time: 31898 microsec
+[   48.648113]: vm_page_bootstrap: 383180 free pages, 10036 wired pages
+[   48.657004]: VM bootstrap: 60 maps, 256 entries and 64 nodes available
+[   48.657018]: Enable all vm_debug options with boot-arg vm_debug=1
+[   48.657074]: Maximum number of VM swap files: 5
+[   48.657227]: bufferhdr               : 0xfffffff1ce758000 - 0xfffffff1ceb4c000 (4048K)
+[   48.657242]: zones                   : 0xfffffff1ceb4c000 - 0xfffffff5ceb4c000 (16G)
+[   48.657252]: mb                      : 0xfffffff5ceb4c000 - 0xfffffff5d4b4c000 (96M)
+[   48.657261]: ipc_kernel_map          : 0xfffffff5d4b4c000 - 0xfffffff5d6b4c000 (32M)
+[   48.657270]: kmem_data_shared_range  : 0xfffffff5d6b4c000 - 0xfffffff74b270000 (5G)
+[   48.657280]: zone_meta               : 0xfffffff74b270000 - 0xfffffff74d430000 (33M)
+[   48.657289]: kmem_io                 : 0xfffffff74d430000 - 0xfffffff78d430000 (1024M)
+[   48.657298]: compressor              : 0xfffffff78d430000 - 0xfffffff8b5468000 (4736M)
+[   48.657308]: ipc_kernel_copy_map     : 0xfffffff8b5468000 - 0xfffffff8b5c68000 (8M)
+[   48.657316]: kmem_data_private_range : 0xfffffff8b5c68000 - 0xfffffffa2a38c000 (5G)
+[   48.657325]: kmem_ptr_range_0        : 0xfffffffa2a38c000 - 0xfffffffb9eab4000 (5G)
+[   48.657333]: bsd_pageable            : 0xfffffffb9eab4000 - 0xfffffffb9fcfc000 (18M)
+[   48.657343]: gIOKitPageableFixed     : 0xfffffffb9fcfc000 - 0xfffffffbffcfc000 (1536M)
+[   48.657358]: vm: "vm_compressor_mode" is 2
+[   48.657377]: Unable to find vm tag  for btlog
+[   48.657410]: zone_init: map VM    0xfffffff1ceb4c000:0xfffffff2684e4000 (2457M, 2457M usable)
+[   48.657433]: zone_init: map RO    0xfffffff2684e4000:0xfffffff29b820000 (819M, 819M usable)
+[   48.657452]: zone_init: map GEN0  0xfffffff29b820000:0xfffffff3351b8000 (2457M, 2457M usable)
+[   48.657469]: zone_init: map GEN1  0xfffffff3351b8000:0xfffffff3ceb50000 (2457M, 2457M usable)
+[   48.657485]: zone_init: map GEN2  0xfffffff3ceb50000:0xfffffff4684e8000 (2457M, 2457M usable)
+[   48.657501]: zone_init: map GEN3  0xfffffff4684e8000:0xfffffff501e80000 (2457M, 2457M usable)
+[   48.657525]: zone_init: map DATA  0xfffffff501e80000:0xfffffff5ceb4c000 (3276M, 3276M usable)
+[   48.657541]: zone_init: metadata  0xfffffff74b280000:0xfffffff74c280000 (16M)
+[   48.657549]: zone_init: metabits  0xfffffff74c280000:0xfffffff74d420000 (17M)
+[   48.657557]: zone_init: extra     0:0 (0B)
+[   48.658138]: VM bootstrap done: 58 maps, 232 entries and 60 nodes left
+[   48.679084]: IOKit IOMD setownership ENABLED
+[   48.679099]: ATM subsystem is initialized
+[   48.680045]: standard timeslicing quantum is 10000 us
+[   48.680054]: standard background quantum is 2500 us
+[   48.680069]: Scheduler: Default of clutch
+[   48.680076]: Setting scheduler priority decay band limit 18
+[   48.680102]: [processor_init] processor 1 belongs to processor set 0 of type 0
+[   48.680121]: [processor_init] processor 2 belongs to processor set 0 of type 0
+[   48.680139]: [processor_init] processor 3 belongs to processor set 0 of type 0
+[   48.680213]: OSLog stream configured: stream: 8192 bytes, cache: 2112 bytes
+[   48.680223]: OSLog stream verification: 0
+[   48.680614]: Log queues configured: slot count: 36, per-slot size: 32768, total size: 1179648
+[   48.680687]: Firehose configured: 16 chunks, 8 io pages
+[   48.680705]: Long logs support configured: size: 16384
+[   48.680715]: [trap_telemetry] trap_telemetry_init
+[   48.681058]: BANK subsystem is initialized
+[   48.681143]: mig_table_max_displ = 90 mach_kobj_count = 381
+[   48.684479]: suspend_cluster_powerdown_locked>calling sched_update_powered_cores to suspend powerdown
+[   48.684498]: kdp_core zlib memory 0x8000
+[   48.684584]: Registered coredump handler for kernel
+[   48.684589]: Serial requested, consistent debug disabled or debug boot arg not present, configuring debugging over serial
+[   48.684602]: Initializing serial KDP
+[   48.685965]: iBoot version: iBoot-8422.100.650
+[   48.685972]: iBoot Stage 2 version: 
+[   48.691618]: IONVRAM.cpp:start:1447 - ...
+[   48.691715]: IONVRAM.cpp:initImageFormat:1586 - NVRAM size is 8192 bytes
+[   48.691732]: IONVRAM.cpp:getNVRAMProperties:1340 - _bankSize=0x2000, _bankCount=0x2, _currentBank=0x1
+[   48.691852]: IONVRAMCHRPHandler.cpp:unserializeImage:487 - NVRAM : commonPartitionOffset - 0x30, commonPartitionSize - 0x1fd0, systemPartitionOffset - 0xffffffff, systemPartitionSize - 0
+[   48.691917]: IONVRAMCHRPHandler.cpp:unserializeVariables:584 - _commonSize 0x1fd0, _systemSize 0
+[   48.691932]: IONVRAM.cpp:handleEphDM:1373 - ephemeral-data-mode not supported
+[   48.692607]: minicrypto: CE caps: AES=1 PMULL=1 SHA1=1 SHA256=1 SHA512=0 RNDR=0
+[   48.692619]: minicrypto: registered (ARMv8/v9 CE: AES, PMULL, SHA256, SHA512, RNDR; DES/3DES ECB/CBC; per-CPU PRNG pool)
+[   48.692636]: ulock_initialize>thread_max=5120, ull_hash_buckets=2048
+[   48.692921]: vm: creating swapout thread
+[   48.692939]: vm: creating swapfile creation thread
+[   48.692958]: vm: creating swapfile GC thread
+[   48.693048]: lockdown_mode: lockdown mode in nvram is off
+[   48.693108]: calling mpo_policy_init for vnguard
+[   48.693116]: Security policy loaded: Guarded vnode policy (vnguard)
+[   48.693123]: calling mpo_policy_init for AMFI
+[   48.693128]: Security policy loaded: Apple Mobile File Integrity (stand-in) (AMFI)
+[   48.693136]: calling mpo_policy_init for Sandbox
+[   48.693141]: Security policy loaded: Seatbelt sandbox policy (stand-in) (Sandbox)
+[   48.699508]: No POST boot-arg set.
+[   48.701041]: PMRD: PMTraceWorker 0x37a330deffb22bad
+[   48.701614]: PMRD: power event 7 args 0x37a330df993d50dd 0x0
+[   48.701683]: PMRD: changePowerStateWithTagToPriv(ON_STATE, 10001)
+[   48.701775]: PMRD: PowerChangeOverride (OFF_STATE->ON_STATE, f, 0x2) tag 0x20064
+[   48.701799]: IOServicePH::kIOMessageSystemCapabilityChange: will 0xf->0xf
+[   48.701816]: PMRD: sysPowerDownHandler message kIOMessageSystemCapabilityChange
+[   48.701825]: PMRD: sysPowerDownHandler cap f -> f (flags 1)
+[   48.701852]: IOServicePH::systemPowerChange to 0x30
+[   48.701877]: PMRD: power event 7 args 0x37a330df993d39bd 0x0
+[   48.702009]: IOServicePH::kIOMessageSystemCapabilityChange: did 0xf->0xf
+[   48.702020]: PMRD: sysPowerDownHandler message kIOMessageSystemCapabilityChange
+[   48.702024]: PMRD: sysPowerDownHandler cap f -> f (flags 2)
+[   48.702031]: PMRD: tellChangeUp OFF_STATE->ON_STATE
+[   48.702042]: PMRD: PowerChangeDone: OFF_STATE->ON_STATE
+[   48.702045]: PMRD: Force re-evaluating aggressiveness
+[   48.702049]: PMRD: changePowerStateWithTagToPriv(ON_STATE, 30002)
+[   48.702061]: PMRD: PowerChangeOverride (ON_STATE->ON_STATE, f, 0x2) tag 0x10001
+[   48.702066]: PMRD: PowerChangeDone: ON_STATE->ON_STATE
+[   48.702071]: PMRD: PowerChangeOverride (ON_STATE->ON_STATE, f, 0x302) tag 0x40064
+[   48.702082]: PMRD: PowerChangeDone: ON_STATE->ON_STATE
+[   48.702090]: PMRD: adjustPowerState ON_STATE, asap 0, idleSleepEnabled 0, _aotNow 0
+[   48.702095]: PMRD: changePowerStateWithTagToPriv(ON_STATE, 50008)
+[   48.702104]: PMRD: PowerChangeOverride (ON_STATE->ON_STATE, f, 0x2) tag 0x30002
+[   48.702109]: PMRD: PowerChangeDone: ON_STATE->ON_STATE
+[   48.702117]: PMRD: PowerChangeOverride (ON_STATE->ON_STATE, f, 0x2) tag 0x50008
+[   48.702121]: PMRD: PowerChangeDone: ON_STATE->ON_STATE
+[   48.703517]: GenericARMPE: platform "D94AP"
+[   48.703534]: psci: method=smc version=1.1 cpu_suspend=0x3 (osi=1 ext_stateid=1) psci_idle=0 psci_cl5=0
+[   48.703578]: cpu_start() cpu: 0
+[   48.703606]: GenericARMCPU: cpu 0 (phys id 0x700) registered
+[   48.703691]: cpu_start() cpu: 1
+[   48.705138]: gic: v3, distributor 0xfffffff1cb614000, cpu 1's redistributor 0xfffffff1cb6e4000, virtual timer on PPI 27
+[   48.705149]: arm_cpu_init(): cpu 1 online
+[   48.705788]: GenericARMCPU: cpu 1 (phys id 0x600) registered
+[   48.705858]: cpu_start() cpu: 2
+[   48.707048]: gic: v3, distributor 0xfffffff1cb614000, cpu 2's redistributor 0xfffffff1cb6c4000, virtual timer on PPI 27
+[   48.707079]: arm_cpu_init(): cpu 2 online
+[   48.707854]: GenericARMCPU: cpu 2 (phys id 0x500) registered
+[   48.707922]: cpu_start() cpu: 3
+[   48.709205]: gic: v3, distributor 0xfffffff1cb614000, cpu 3's redistributor 0xfffffff1cb6a4000, virtual timer on PPI 27
+[   48.709213]: arm_cpu_init(): cpu 3 online
+[   48.710048]: GenericARMCPU: cpu 3 (phys id 0x400) registered
+[   48.710111]: GenericARMPE: 4 of 4 processors are running
+[   48.710167]: Copyright (c) 1982, 1986, 1989, 1991, 1993
+	The Regents of the University of California. All rights reserved.
+
+[   48.710178]: bsd_init: calling kauth_init
+[   48.710184]: bsd_init: calling process_name
+[   48.710188]: bsd_init: calling get_bsdthread_info
+[   48.710191]: MAC Framework successfully initialized
+[   48.710325]: bsd_init: calling chgproccnt
+[   48.710328]: bsd_init: calling kmem_suballoc
+[   48.710349]: bsd_init: calling bsd_bufferinit
+[   48.711053]: MiniIOMobileFramebuffer: resting island black on the panel at 0,0, 0x0
+[   48.711076]: MiniIOMobileFramebuffer: display 1320x2868 on a panel of 1440x3200 (5760 bytes per row)
+[   48.712368]: using 7694 buffer headers and 5895 cluster IO buffer headers
+[   48.712425]: bsd_init: calling IOKitInitializeTime
+[   48.712503]: clock_initialize_calendar system does not have monotonic clock
+[   48.712512]: bsd_init: calling vfsinit
+[   48.713000]: ktriage_register_subsystem_strings: set subsystem 8 strings
+[   48.713103]: bsd_init: calling proc_uuid_policy_init()
+[   48.713189]: bsd_init: calling mbinit
+[   48.713202]: mbinit: done [96 MB total pool size, (64/32) split]
+[   48.713214]: bsd_init: calling knote_init
+[   48.713217]: bsd_init: calling eventhandler_init
+[   48.713220]: bsd_init: calling aio_init
+[   48.713223]: New aio workqueue implementation selected
+[   48.713346]: bsd_init: calling pshm_cache_init
+[   48.713349]: bsd_init: calling psem_cache_init
+[   48.713377]: bsd_init: calling nwk_wq_init
+[   48.713395]: bsd_init: calling dlil_init
+[   48.713411]: SK: netagent is enabled by default for this platform
+[   48.713957]: DLIL: running SUM16 self-tests ... PASSED
+[   48.714783]: dlil_init: Waiting for all the create dlil kernel threads to get scheduled at least once.
+[   48.714813]: dlil_init: All the created dlil kernel threads have been scheduled at least once. Proceeding.
+[   48.714823]: bsd_init: calling socketinit
+[   48.714834]: bsd_init: calling domaininit
+[   48.715103]: igmp_init: initializing
+[   48.715228]: mld_init: initializing
+[   48.715309]: bsd_init: calling skywalk_init
+[   48.715431]: SK[0]: skmem_region_init              seg_size 16384, md_seg_size 16384, drv_buf_seg_size 65536 [eff 65536], usr_buf_seg_size 16384
+[   48.716660]: SK[0]: nx_fsw_prov_init               initializing com.apple.nexus.flowswitch
+[   48.716667]: SK[0]: nxdom_prov_add                 nxdom_prov 0xfffffff007e0cc58 (com.apple.nexus.flowswitch) dom flowswitch
+[   48.716680]: SK[0]: nx_upipe_prov_init             initializing com.apple.nexus.upipe
+[   48.716685]: SK[0]: nxdom_prov_add                 nxdom_prov 0xfffffff007e0e308 (com.apple.nexus.upipe) dom upipe
+[   48.716696]: SK[0]: nx_kpipe_prov_init             initializing com.apple.nexus.kpipe
+[   48.716700]: SK[0]: nxdom_prov_add                 nxdom_prov 0xfffffff007e0ed20 (com.apple.nexus.kpipe) dom kpipe
+[   48.716711]: SK[0]: nx_netif_prov_init             initializing com.apple.nexus.netif
+[   48.716715]: SK[0]: nxdom_prov_add                 nxdom_prov 0xfffffff007e0d700 (com.apple.nexus.netif) dom netif
+[   48.716725]: SK[0]: nx_netif_prov_init             initializing com.apple.nexus.netif.compat
+[   48.716730]: SK[0]: nxdom_prov_add                 nxdom_prov 0xfffffff007e0d810 (com.apple.nexus.netif.compat) dom netif
+[   48.716764]: SK[0]: ch_redzone_init                __ch_umd_redzone_cookie: 0xb968623d69cd0e96
+[   48.716902]: SK[0]: netns_init                     initializing global namespaces
+[   48.716927]: SK[0]: netns_init                     initialized netns
+[   48.716942]: SK[0]: protons_init                   initialized protons
+[   48.716947]: SK[0]: flowidns_init                  initialized flow ID namespace
+[   48.716960]: Skywalk: running self-tests
+[   48.716962]: Skywalk: sk_copy64_8 ... PASSED
+[   48.716965]: Skywalk: sk_copy32_8 ... PASSED
+[   48.716968]: Skywalk: sk_copy64_16 ... PASSED
+[   48.716971]: Skywalk: sk_copy32_16 ... PASSED
+[   48.716974]: Skywalk: sk_copy64_20 ... PASSED
+[   48.716978]: Skywalk: sk_copy64_24 ... PASSED
+[   48.716980]: Skywalk: sk_copy64_32 ... PASSED
+[   48.716984]: Skywalk: sk_copy32_32 ... PASSED
+[   48.716987]: Skywalk: sk_copy64_40 ... PASSED
+[   48.716990]: Skywalk: sk_copy64_64x ... PASSED
+[   48.716993]: Skywalk: sk_copy64_32x ... PASSED
+[   48.716996]: Skywalk: sk_copy64_8x ... PASSED
+[   48.716999]: Skywalk: sk_copy64_4x ... PASSED
+[   48.717002]: Skywalk: sk_zero_16 ... PASSED
+[   48.717005]: Skywalk: sk_zero_32 ... PASSED
+[   48.717008]: Skywalk: sk_zero_48 ... PASSED
+[   48.717011]: Skywalk: sk_zero_128 ... PASSED
+[   48.717030]: Skywalk: memcmp mask ... PASSED
+[   48.717578]: bsd_init: calling memorystatus_freeze_init
+[   48.717581]: bsd_init: calling memorystatus_init
+[   48.717786]: bsd_init: calling sysctl_mib_init
+[   48.717792]: bsd_init: calling bsd_autoconf
+[   48.717794]: bsd_autoconf: calling kminit
+[   48.720002]: bsd_init: calling loopattach
+[   48.720028]: ifclassq instance 0xfffffff3351fc400 createdigmp_domifattach: called for ifp lo
+[   48.720063]: igmp_domifattach: allocated igmp_ifinfo for ifp lo
+[   48.720067]: mld_domifattach: called for ifp lo0
+[   48.720072]: mld_domifattach: allocated mld_ifinfo for ifp lo0
+[   48.720075]: ifnet_attach: All kernel threads created for interface lo0 have been scheduled at least once. Proceeding.
+[   48.720094]: lo0: attached
+[   48.720100]: bsd_init: calling ether_family_init
+[   48.720157]: SK[0]: nxdom_prov_ext_init            initializing com.apple.feth
+[   48.720162]: SK[0]: nxdom_prov_add                 nxdom_prov 0xfffffff335189fa0 (com.apple.feth) dom netif
+[   48.720176]: SK[0]: nxdom_prov_ext_init            initializing com.apple.headless
+[   48.720180]: SK[0]: nxdom_prov_add                 nxdom_prov 0xfffffff335188aa0 (com.apple.headless) dom netif
+[   48.720224]: SK[0]: nxdom_prov_ext_init            initializing com.apple.utun
+[   48.720228]: SK[0]: nxdom_prov_add                 nxdom_prov 0xfffffff3351890c0 (com.apple.utun) dom netif
+[   48.720243]: SK[0]: nxdom_prov_ext_init            initializing com.apple.ipsec
+[   48.720247]: SK[0]: nxdom_prov_add                 nxdom_prov 0xfffffff33518a400 (com.apple.ipsec) dom netif
+[   48.720274]: SK[0]: nxdom_prov_ext_init            initializing com.apple.redirect
+[   48.720278]: SK[0]: nxdom_prov_add                 nxdom_prov 0xfffffff335188c60 (com.apple.redirect) dom netif
+[   48.720296]: kctl_test_init ctl_sendsize 262144 ctl_recvsize 2097152kctl_test_register: OK kctlref 0xb000b kctlid b ctl_sendsize 262144 ctl_recvsize 2097152bsd_init: calling net_init_run
+[   48.720340]: skip attaching fsw to lo0 using legacy TX model
+[   48.720487]: Reinit'd ND information for interface lo0
+[   48.720585]: bsd_init: calling inittodr
+[   48.720588]: bsd_init: calling setconf
+[   48.720766]: Added memory device md0/rmd0 (01000000/0E000000) at FFFFFFF00C000000 for 0000000000400000
+[   48.720791]: Added memory device md1/rmd1 (01000001/0E000001) at FFFFFFF009A70000 for 0000000000400000
+[   48.720804]: BSD root: md0, major 1, minor 0
+[   48.720812]: bsd_init: vfs_mountroot
+[   48.720891]: spec_open : si_devbsdunit initialized to (0), throttle_mask is (0x0), isssd is (0)
+[   48.721281]: apfs: device 1,0: requests to it cost next to nothing (a disk in memory)
+[   48.721340]: apfs: 4 threads on a request of many pieces (3 helpers)
+[   48.721435]: apfs: volume 0 "Boot" of container 0 (at 0 MB): 2 files, 17 directories, 10 blocks of 4096 used
+[   48.721479]: bsd_init: calling VFS_ROOT
+[   48.721501]: bsd_init: calling devfs_kernel_mount
+[   48.723902]: devfs: ufs_splash: name slot allocation failed (Errno=17)
+[   48.723910]: ufs: no node for ufs_splash (the same name twice?)
+[   48.723959]: devfs: ufs_logdump: name slot allocation failed (Errno=17)
+[   48.723966]: ufs: no node for ufs_logdump (the same name twice?)
+[   48.724394]: AnnibaleDisk: published IOKit service 'disk0' (Size 60129542144 bytes)
+[   48.724546]: AnnibaleDisk: published AppleAPFSContainer 'disk1'
+[   48.724631]: MiniIOMobileFramebuffer: reserved 96 MB runtime recording buffer at 0x20a9d0000
+[   48.724638]: AnnibaleDisk: published volume 'disk1s1' (System, Role System)
+[   48.724741]: AnnibaleDisk: published volume 'disk1s2' (Data, Role Data)
+[   48.724841]: AnnibaleDisk: published volume 'disk1s3' (Preboot, Role Preboot)
+[   48.725025]: MiniAppleARMBacklight: brightness 5 to 6750, 5 to 400 nits, start 6750 (400.000 nits); calibration 5/140/400 nits, marketing table of 11
+[   48.725050]: ufs: created standard Apple /dev/disk* and /dev/rdisk* devfs nodes
+[   48.725057]: ufs: 119 partitions of the phone's storage as /dev/ufs_NAME and /dev/rufs_NAME, read only, through the loader's page at a1257000 and its 4096 KB buffer
+[   48.769421]: ufs: PMK8550 RTC read failed; retaining the platform clock
+[   48.769526]: ufs: darwin_var is an APFS container; darwin_nvram keeps NVRAM and the panic log
+[   48.769560]: AnnibaleNVRAM: 2 banks of 8192 bytes at the start of darwin_nvram
+[   48.769933]: IONVRAMCHRPHandler.cpp:findCurrentBank:884 - currentBank=0x1, gen=0x2
+[   48.770110]: daudio: initializing ADSP AudioReach & LPASS subsystem...
+[   48.770939]: daudio: stream 0x1001 configured for SMMU bypass: slot 8, context bank 74
+[   48.771723]: daudio: stream 0x1081 configured for SMMU bypass: slot 8, context bank 74
+[   48.772505]: daudio: stream 0x1061 configured for SMMU bypass: slot 8, context bank 74
+[   48.772529]: daudio: 64 KiB contiguous DMA buffer ready at PA 0xcf66f000 (DSP 0x1cf66f000)
+[   48.772605]: daudio: I2S1 TLMM pins GPIO121-124 configured for secondary MI2S (func 1)
+[   48.780590]: damp: hub_i2c0 (SDA GPIO64=1, SCL GPIO65=1, ldob15=0) bus_online=1
+[   48.849326]: damp: I2C bus scan (rst_deassert=0): none
+[   48.851570]: damp: configured default TFA986x profile (top 0x36 [5885 mOhm], bottom 0x34 [5827 mOhm])
+[   48.851585]: annibale-audio: sound goes to annibale-reach
+[   48.851619]: daudio: ADSP AudioReach initialization completed
+[   48.851625]: dmic: initializing LPASS DMIC / VA Macro / AudioReach microphone subsystem...
+[   48.851625]: daudio: feeder thread running, waiting for LPASS ADSP GPR channel...
+[   48.851667]: dmic: registered /dev/annibale-mic (major 20)
+[   48.851711]: dmic: capture feeder thread running
+[   48.851740]: bsd_init: calling siginit
+[   48.851744]: bsd_init: calling bsd_utaskbootstrap
+[   48.851940]: bsd_init: calling mountroot_post_hook
+[   48.851944]: bsd_init: done
+[   48.851949]: resume_cluster_powerdown_locked>calling sched_update_powered_cores to resume powerdown
+[   48.851984]: No POST boot-arg set.
+[   48.851996]: bsd_init: bsd_do_post - doneload_init_program: attempting to load /usr/appleinternal/sbin/launchd.development
+[   48.852236]: vm: initializing swap
+[   48.852241]: vm: starting swapout thread
+[   48.852248]: vm: starting swapfile creation thread
+[   48.852257]: vm: starting swapfile GC thread
+[   48.852266]: VM Swap Subsystem is ON
+[   48.852291]: Failed to open swap file 2
+[   48.852302]: low swap: failed to create swapfile
+[   48.852306]: low swap: failed to create swapfile
+[   48.852492]: load_init_program: attempting to load /sbin/launchd
+[   48.859248]: spec_open : si_devbsdunit initialized to (0), throttle_mask is (0x0), isssd is (0)
+[   48.859604]: apfs: device 1,1: requests to it cost next to nothing (a disk in memory)
+[   48.859715]: apfs: volume 0 "annibale" of container 0 (at 0 MB): 136 files, 25 directories, 656 blocks of 4096 used
+[   48.861945]: spec_open : si_devbsdunit initialized to (0), throttle_mask is (0x0), isssd is (0)
+[   48.952148]: apfs: device 2,34: requests to it are worth putting together
+[   48.954190]: apfs: volume 0 "LuckG23G90.D94OS" of container 0 (at 0 MB): 215790 files, 231675 directories, 2208841 blocks of 4096 used
+[   48.974644]: vfs_switch_root : shuffling mount points : /flash <-> / <-> private/preboot
+[   48.974684]: will preserve mountpoint across pivot: /dev
+[   48.974693]: skipping preserved mountpoint because not found or error: 2: System/Volumes/Preboot
+[   48.974705]: skipping preserved mountpoint because not found or error: 2: System/Volumes/Recovery
+[   48.974715]: skipping preserved mountpoint because not found or error: 2: System/Volumes/VM
+[   48.974725]: skipping preserved mountpoint because not found or error: 2: System/Volumes/Update
+[   48.974735]: skipping preserved mountpoint because not found or error: 2: System/Volumes/iSCPreboot
+[   48.974745]: skipping preserved mountpoint because not found or error: 2: System/Volumes/Hardware
+[   48.974754]: skipping preserved mountpoint because not found or error: 2: System/Volumes/xarts
+[   48.974769]: skipping preserved mountpoint because not found or error: 2: FactoryLogs
+[   48.974778]: skipping preserved mountpoint because not found or error: 2: System/Volumes/Diags
+[   48.977894]: vfs_switch_root : done shuffling mount points with error: 0
+[   48.977903]: annibale: /flash is the root now, the one before it on /private/preboot: 0
+[   48.977994]: vnode_create_internal: alias vnode (vid = 720878583) is in state of change (start) v_flags = 0x820 v_numoutput = 0
+[   48.978010]: vnode_create_internal: alias vnode (vid = 720878583), is in state of change (end) v_flags = 0x820 v_numoutput = 0
+[   48.981189]: apfs: device 2,34: requests to it are worth putting together
+[   48.982209]: apfs: volume "LuckG23G90.D94SystemCryptex" of container 1 of /dev/ufs_darwin grafted onto directory 48 of "Boot": inode numbers 0x1000000000000000 and 4692 after
+[   48.983797]: apfs: device 2,34: requests to it are worth putting together
+[   48.984692]: apfs: volume "AppCryptex" of container 2 of /dev/ufs_darwin grafted onto directory 47 of "Boot": inode numbers 0x2000000000000000 and 2137 after
+[   48.987887]: spec_open : si_devbsdunit initialized to (0), throttle_mask is (0x0), isssd is (0)
+[   48.994118]: apfs: device 2,35: requests to it are worth putting together
+[   48.995686]: apfs: volume "Data" is writable: 8368895 blocks free
+[   48.995695]: apfs: volume 0 "Data" of container 0 (at 0 MB): 16 files, 150 directories, 31 blocks of 4096 used
+[   49.003814]: apfs: pagein asks for 32768 bytes at a time (page size 16384)
+[   49.004584]: usertrap: hello_dyn[2] exception 2 code 0x1 0xd65f0fff: pc 0x1014cfd04 lr 0x101443150 sp 0x16ec676f0, shared cache slide 0x0
+[   49.004603]: usertrap:   called from 0x0
+[   49.004825]: hello_dyn[2] Corpse allowed 1 of 5
+[   49.004975]: Failed to send exception EXC_CORPSE_NOTIFY. error code: 5 for pid 2
+[   49.005186]: Corpse released, count at 0
+[   49.006367]: usertrap: bbfw_extract[3] exception 2 code 0x1 0xd65f0fff: pc 0x10105fd04 lr 0x100fd3150 sp 0x16f5736c0, shared cache slide 0x0
+[   49.006402]: usertrap:   called from 0x0
+[   49.006562]: bbfw_extract[3] Corpse allowed 1 of 5
+[   49.006708]: Failed to send exception EXC_CORPSE_NOTIFY. error code: 5 for pid 3
+[   49.006946]: Corpse released, count at 0
+[   49.010823]: usertrap: launchd[1] exception 2 code 0x1 0xd65f0fff: pc 0x101587d04 lr 0x1014fb150 sp 0x16ed6f6b0, shared cache slide 0x0
+[   49.010844]: usertrap:   called from 0x0
+[   49.010898]: pid 1 exited -- exit reason namespace 2 subcode 0x4, description none
+[   49.010913]: coredump (launchd, pid 1): writing core to /private/var/cores/launchd.core
+[   49.010944]: coredump (launchd, pid 1): failed to open core dump file /private/var/cores/launchd.core: error 2
+[   49.010955]: coredump (launchd, pid 1): core dump failed: error 2
+
+[   49.010962]: Failed to generate core file for pid: 1: error 2, took 0.000 seconds
+
+--- panic buffer ---
+panic(cpu 1 caller 0xfffffff007ce30cc):  initproc failed to start -- exit reason namespace 2 subcode 0x4 description: none
+Debugger message: panic
+Device: D94AP
+Hardware Model: iPhone17,2
+ECID: 00000414E4E30001
+Boot args: debug=0x8 hv_wdt_pet=1 ufs_shared_pa=0x00000000a1257000 debug=0x10e rootdev=md0 root_apfs=ufs_darwin launchd_unsecure_cache=1 cpus=4 bootcpu=7 dl_max=1 ufs=2 ufs_native=0 boot_defaults=0 fbwidth=1320 fbheight=2868 fbpitch=460 fb_dcs=0 fb_flip=0 usertrap=1 applog=1 autounlock=1
+Memory ID: 0x0
+OS release type: Not set yet
+OS version: Not set yet
+Kernel version: Darwin Kernel Version 25.6.0: Mon Oct 26 12:50:44 CST 2026; builder:xnu12377[xnu-12377.121.6-1-gaec10a9-dirty]/BUILD/obj/DEVELOPMENT_ARM64_BCM2837
+Kernel UUID: C71F02B3-2965-3ECC-9398-8915830464C4
+Boot session UUID: 6E6FB2B0-F4C9-49BC-A436-08DA0D261061
+iBoot version: iBoot-8422.100.650
+iBoot Stage 2 version: 
+secure boot?: NO
+roots installed: 0
+Paniclog version: 15
+Kernel text base:  0xfffffff007004000
+mach_absolute_time: 0x461e39cb
+Epoch Time:        sec       usec
+  Boot    : 0x5c295c30 0x00000000
+  Sleep   : 0x00000000 0x00000000
+  Wake    : 0x00000000 0x00000000
+  Calendar: 0x5c295c30 0x0004a219
+
+Zone info:
+  Zone map: 0xfffffff1ceb4c000 - 0xfffffff5ceb4c000
+  . VM    : 0xfffffff1ceb4c000 - 0xfffffff2684e4000
+  . RO    : 0xfffffff2684e4000 - 0xfffffff29b820000
+  . GEN0  : 0xfffffff29b820000 - 0xfffffff3351b8000
+  . GEN1  : 0xfffffff3351b8000 - 0xfffffff3ceb50000
+  . GEN2  : 0xfffffff3ceb50000 - 0xfffffff4684e8000
+  . GEN3  : 0xfffffff4684e8000 - 0xfffffff501e80000
+  . DATA  : 0xfffffff501e80000 - 0xfffffff5ceb4c000
+  Metadata: 0xfffffff74b280000 - 0xfffffff74c280000
+  Bitmaps : 0xfffffff74c280000 - 0xfffffff74d420000
+  Extra   : 0 - 0
+
+TPIDRx_ELy = {1: 0xfffffff3ced45c00  0: 0x0000000000000001  0ro: 0x0000000000000000 }
+CORE 0: PC=0xfffffff007553f00, LR=0xfffffff007553efc, FP=0xfffffffb9e9a7e90
+CORE 1 is the one that panicked. Check the full backtrace for details.
+CORE 2: PC=0xfffffff007553f00, LR=0xfffffff007553efc, FP=0xfffffffb9e977e90
+CORE 3: PC=0xfffffff007553f00, LR=0xfffffff007553efc, FP=0xfffffffa2a593e90
+Compressor Info: 0% of compressed pages limit (OK) and 0% of segments limit (OK) with 0 swapfiles and OK swap space
+Panicked task 0xfffffff3351a37d8: 4 pages, 1 threads: pid 1: launchd
+Panicked thread: 0xfffffff3ced45c00, backtrace: 0xfffffffb9ea9f160, tid: 205
+		  lr: 0xfffffff00734c4bc  fp: 0xfffffffb9ea9f1e0
+		  lr: 0xfffffff00755eb38  fp: 0xfffffffb9ea9f200
+		  lr: 0xfffffff00754d32c  fp: 0xfffffffb9ea9f250
+		  lr: 0xfffffff007cc20a8  fp: 0xfffffffb9ea9f360
+		  lr: 0xfffffff00754c72c  fp: 0xfffffffb9ea9f370
+		  lr: 0xfffffff00734b95c  fp: 0xfffffffb9ea9f840
+		  lr: 0xfffffff00734cd18  fp: 0xfffffffb9ea9f9f0
+		  lr: 0xfffffff007c8ef30  fp: 0xfffffffb9ea9fa10
+		  lr: 0xfffffff007ce30cc  fp: 0xfffffffb9ea9fa70
+		  lr: 0xfffffff0079830bc  fp: 0xfffffffb9ea9fbb0
+		  lr: 0xfffffff0079826bc  fp: 0xfffffffb9ea9fc40
+		  lr: 0xfffffff00799f7d0  fp: 0xfffffffb9ea9fc90
+		  lr: 0xfffffff00799fb08  fp: 0xfffffffb9ea9fcd0
+		  lr: 0xfffffff0073401bc  fp: 0xfffffffb9ea9fd20
+		  lr: 0xfffffff00754cb68  fp: 0xfffffffb9ea9fd30
+		  lr: 0xfffffff00754cd40  fp: 0xfffffffb9ea9fd50
+		  lr: 0xfffffff00734ebe8  fp: 0xfffffffb9ea9fda0
+		  lr: 0xfffffff007cc3380  fp: 0xfffffffb9ea9fdb0
+		  lr: 0xfffffff00754d380  fp: 0xfffffffb9ea9fe00
+		  lr: 0xfffffff007cc20a8  fp: 0xfffffffb9ea9ff10
+		  lr: 0xfffffff00754c72c  fp: 0xfffffffb9ea9ff20
+		  lr: 0x0000000101587d04  fp: 0x0000000000000000
+
+CPU event history @ 00000000461e7455: (CPD cycles: 0)
+ 0000000045abcfa5: CPU_BOOT_REQUESTED 1
+ 0000000045ac955c: CPU_ACTIVE 1
+ 0000000045ac9e3a: CPU_BOOT_REQUESTED 2
+ 0000000045ad55c6: CPU_ACTIVE 2
+ 0000000045ad5fb5: CPU_BOOT_REQUESTED 3
+ 0000000045ae23be: CPU_ACTIVE 3
+ 00000000461e251f: PLATFORM_PANIC 0
+
+
+** Stackshot Succeeded ** Bytes Traced 6937 (Uncompressed 20784) **
+Original panic string:
+panic(cpu 1 caller 0xfffffff007ce30cc):  initproc failed to start -- exit reason namespace 2 subcode 0x4 description: none
+handshake structure not initialized
+apple80211: in this run: set 20 (ASSOCIATE) 0 times, answered 0 times

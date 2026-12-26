@@ -1,0 +1,7 @@
+# Basic UI smoke: the automation server is up, the home screen draws, no health faults.
+wait 5
+cmd sysctl kern.hakios.battery_soc
+cmd sysctl hw.backlight.level
+shot smoke-home
+log smoke-home
+check

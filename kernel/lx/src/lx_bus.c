@@ -29,6 +29,7 @@
 #include <linux/device.h>
 #include <linux/io.h>
 #include <linux/of.h>
+#include <linux/of_address.h>
 #include <linux/of_reserved_mem.h>
 #include <linux/skbuff.h>
 
@@ -92,7 +93,8 @@ driver_says(const char *kind, const char *format, va_list list)
 	vsnprintf(line, sizeof(line), format, list);
 	length = strlen(line);
 	/* (Linux ends a line for whoever has not) */
-	printf("ath11k%s: %s%s", kind, line, length != 0 && line[length - 1] == '\n' ? "" : "\n");
+	printf("%llu ms ath11k%s: %s%s", (unsigned long long)(lx_os_nanoseconds() / 1000000ull), kind, line,
+	    length != 0 && line[length - 1] == '\n' ? "" : "\n");
 }
 
 void
@@ -112,7 +114,8 @@ driver_complains(const char *kind, const char *format, va_list list)
 	char line[320];
 
 	vsnprintf(line, sizeof(line), format, list);
-	lx_tell("ath11k %s: %s%s", kind, line, line[0] != 0 && line[strlen(line) - 1] == '\n' ? "" : "\n");
+	lx_tell("%llu ms ath11k %s: %s%s", (unsigned long long)(lx_os_nanoseconds() / 1000000ull), kind, line,
+	    line[0] != 0 && line[strlen(line) - 1] == '\n' ? "" : "\n");
 }
 
 void
@@ -671,10 +674,70 @@ static const struct ath11k_hif_ops bus_ops_irq = {
 
 /* ---- the device tree, of which there is none ------------------------------------------------------ */
 
+const struct property *
+of_find_property(const struct device_node *np, const char *name, int *lenp)
+{
+	return (NULL);
+}
+
+const void *
+of_get_property(const struct device_node *np, const char *name, int *lenp)
+{
+	return (NULL);
+}
+
 int
 of_property_read_string(const struct device_node *np, const char *name, const char **out)
 {
 	return (-EINVAL);
+}
+
+int
+of_property_read_u32_index(const struct device_node *np, const char *name, u32 index, u32 *out)
+{
+	return (-EINVAL);
+}
+
+bool
+of_device_is_compatible(const struct device_node *np, const char *compatible)
+{
+	return (false);
+}
+
+struct device_node *
+of_get_child_by_name(const struct device_node *np, const char *name)
+{
+	return (NULL);
+}
+
+struct device_node *
+of_find_node_by_phandle(phandle handle)
+{
+	return (NULL);
+}
+
+struct device_node *
+of_parse_phandle(const struct device_node *np, const char *name, int index)
+{
+	return (NULL);
+}
+
+const struct of_device_id *
+of_match_node(const struct of_device_id *matches, const struct device_node *np)
+{
+	return (NULL);
+}
+
+struct device_node *
+of_find_node_by_type(struct device_node *from, const char *type)
+{
+	return (NULL);
+}
+
+int
+of_address_to_resource(struct device_node *np, int index, struct resource *r)
+{
+	return (-ENODEV);
 }
 
 bool
@@ -769,6 +832,96 @@ start_cut_short(void)
 	return (stop || lx_os_option("wifi_ending"));
 }
 
+/*
+ * The radio on PCIe (radio model 1): its driver is Linux's ath11k pci.c / pcic.c / mhi.c and
+ * the MHI host (kernel/lx/src/lx_pci.c, lx_qrtr.c). Registering the PCI driver probes the
+ * endpoint synchronously, which starts the firmware through MHI; the QMI exchange and the
+ * firmware's start then run on the driver's own threads until it is registered.
+ */
+static int
+bring_up_pcie(void)
+{
+	static bool mhi_ready, qrtr_ready;
+	struct ath11k_base *ab;
+	unsigned long long began;
+	bool up;
+	int ret;
+
+	if (!mhi_ready) {
+		if ((ret = lx_initcall_mhi_init()) != 0) {
+			lx_tell("lx: PCIe: the MHI bus cannot be registered: %d\n", ret);
+			return (ret < 0 ? -ret : ret);
+		}
+		mhi_ready = true;
+	}
+	if (!qrtr_ready) {
+		if ((ret = lx_qrtr_init()) != 0) {
+			lx_tell("lx: PCIe: the QRTR MHI driver cannot be registered: %d\n", ret);
+			return (ret < 0 ? -ret : ret);
+		}
+		qrtr_ready = true;
+	}
+	began = lx_os_nanoseconds();
+	lx_tell("lx: PCIe: registering the ath11k PCI driver (MHI firmware download follows)\n");
+	ret = lx_initcall_ath11k_pci_init();
+	if (ret != 0) {
+		lx_tell("lx: PCIe: the ath11k PCI driver cannot be registered: %d\n", ret);
+		return (ret < 0 ? -ret : ret);
+	}
+	ab = lx_pci_get_ab();
+	if (ab == NULL) {
+		lx_tell("lx: PCIe: the endpoint did not probe (%llu ms)\n", (lx_os_nanoseconds() - began) / 1000000ull);
+		lx_exitcall_ath11k_pci_exit();
+		return (EIO);
+	}
+	lx_tell("lx: PCIe: probe returned after %llu ms; waiting for the firmware to say it is ready\n",
+	    (lx_os_nanoseconds() - began) / 1000000ull);
+	while (!test_bit(ATH11K_FLAG_REGISTERED, &ab->dev_flags) && !test_bit(ATH11K_FLAG_QMI_FAIL, &ab->dev_flags) &&
+	    lx_os_nanoseconds() - began < 90000000000ull && !start_cut_short()) {
+		lx_pause_ms(10);
+	}
+	up = test_bit(ATH11K_FLAG_REGISTERED, &ab->dev_flags);
+	lx_tell("lx: PCIe: %llu ms after its start the driver %s; its flags: %#lx\n", (lx_os_nanoseconds() - began) / 1000000ull,
+	    up ? "IS UP: the firmware has said \"unified ready\"" : test_bit(ATH11K_FLAG_QMI_FAIL, &ab->dev_flags) ?
+	    "HAS FAILED its QMI exchange and wound itself down" : "HAS NOT GOT THROUGH its exchange with the firmware",
+	    ab->dev_flags);
+	if (!up) {
+		bool qmi_fail = test_bit(ATH11K_FLAG_QMI_FAIL, &ab->dev_flags);
+
+		lx_pause_ms(200);
+		lx_exitcall_ath11k_pci_exit();		/* (frees ab: read its flags first) */
+		return (qmi_fail ? EIO : ETIMEDOUT);
+	}
+	lx_pause_ms(1000);
+	say_radio(ab);
+
+	if (start_cut_short()) {
+		lx_exitcall_ath11k_pci_exit();
+		lx_tell("lx: the run ends: the PCIe driver is down again\n");
+		return (EIO);
+	}
+	lx_os_lock();
+	driver = ab;
+	lx_os_unlock();
+	if (lx_os_option("wifi_station")) {
+		if ((ret = lx_station_offer()) == 0) {
+			return (0);
+		}
+	} else if (lx_os_option("wifi_join")) {
+		if ((ret = lx_station_join()) == 0) {
+			if (lx_os_option("wifi_hold")) {
+				lx_pause_ms(1000 * lx_os_option("wifi_hold"));
+				lx_station_say();
+			}
+			return (0);
+		}
+	} else {
+		ret = lx_os_option("wifi_scan") ? lx_station_scan() : 0;
+	}
+	driver_down();
+	return (ret);
+}
+
 static int
 bring_up(void)
 {
@@ -790,7 +943,7 @@ bring_up(void)
 		ath11k_debug_mask = 0;
 		bus.said = SAID_FIRST;
 	} else {
-		ath11k_debug_mask = ATH11K_DBG_QMI | ATH11K_DBG_BOOT | ATH11K_DBG_AHB | ATH11K_DBG_WMI | ATH11K_DBG_REG | ATH11K_DBG_MAC;
+		ath11k_debug_mask = ATH11K_DBG_QMI | ATH11K_DBG_BOOT | ATH11K_DBG_WMI | ATH11K_DBG_REG | ATH11K_DBG_MAC;
 	}
 	/*
 	 * The driver's parameter "frame_mode": Ethernet. The firmware then puts frames into 802.11
@@ -798,6 +951,9 @@ bring_up(void)
 	 * above is what goes over a cable.
 	 */
 	ath11k_frame_mode = ATH11K_HW_TXRX_ETHERNET;
+	if (lx_os_radio_model() == 1) {
+		return (bring_up_pcie());
+	}
 	device.of_node = &node;
 	device.kobj.name = "wifi";
 
@@ -951,11 +1107,28 @@ static void
 driver_down(void)
 {
 	struct ath11k_base *ab;
+	bool pcie = lx_os_radio_model() == 1;
 
 	lx_os_lock();
 	ab = driver;
 	driver = NULL;
 	lx_os_unlock();
+	if (pcie) {
+		if (ab == NULL) {
+			if (lx_pci_get_ab() != NULL) {
+				lx_exitcall_ath11k_pci_exit();
+			}
+			return;
+		}
+		for (unsigned ms = 0; __sync_fetch_and_add(&life.sending, 0) != 0 && ms < 1000; ms++) {
+			lx_pause_ms(1);
+		}
+		lx_station_withdraw();
+		lx_station_leave();
+		lx_exitcall_ath11k_pci_exit();
+		lx_tell("lx: the PCIe driver is down again\n");
+		return;
+	}
 	if (ab == NULL) {
 		/* (a start that gave up, or one cut short: whatever of the bus it started is stopped, and the registers closed,
 		 * before the DSP is shut down) */

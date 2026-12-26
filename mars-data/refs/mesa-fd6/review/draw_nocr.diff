@@ -1,0 +1,633 @@
+--- /tmp/mesa-orig/mesa-26.2.5/src/gallium/drivers/freedreno/a6xx/fd6_draw.cc	2026-10-14 23:12:24
++++ mesa-26.2.5/src/gallium/drivers/freedreno/a6xx/fd6_draw.cc	2026-12-20 05:43:38
+@@ -8,6 +8,7 @@
+  */
+ 
+ #include "pipe/p_state.h"
++#include "util/perf_draw.h"
+ #include "util/u_memory.h"
+ #include "util/u_prim.h"
+ #include "util/u_string.h"
+@@ -29,6 +30,8 @@
+ 
+ #include "fd6_pack.h"
+ 
++extern "C" void annibale_fs_dump_flush(void);
++
+ enum draw_type {
+    DRAW_DIRECT_OP_NORMAL,
+    DRAW_DIRECT_OP_INDEXED,
+@@ -239,12 +242,56 @@
+    }
+ }
+ 
++/* The program-state segment holds most of every slow draw measured so far. These marks split it at
++ * the calls that stand on their own; the recorder is the caller's cursor, so an inner mark lands in
++ * the same list as the draw's own segments. */
++struct fd_draw_state_seg {
++   const char *name;
++   uint64_t us;
++};
++
++struct fd_draw_seg_recorder {
++   struct fd_draw_state_seg *segs;
++   unsigned *count;
++   uint64_t *cursor;
++};
++
++static void
++fd_seg_mark(struct fd_draw_seg_recorder *rec, const char *name)
++{
++   uint64_t now = fd_perf_us();
++
++   if (rec->count && *rec->count < 20) {
++      rec->segs[*rec->count].name = name;
++      rec->segs[*rec->count].us = now - *rec->cursor;
++      (*rec->count)++;
++   }
++   *rec->cursor = now;
++}
++
++/* ir3_cache_lookup, which the program-state segment spends its time in, takes no recorder: it is
++ * shared with other drivers. This hook and the pointer let it add marks to the active draw's cursor
++ * and cost one test on every other draw. */
++static struct fd_draw_seg_recorder *fd_active_rec;
++
++extern "C" void
++fd6_seg_mark_hook(const char *name)
++{
++   if (fd_active_rec)
++      fd_seg_mark(fd_active_rec, name);
++}
++
+ template <fd6_pipeline_type PIPELINE>
+ static const struct fd6_program_state *
+-get_program_state(struct fd_context *ctx, const struct pipe_draw_info *info)
++get_program_state(struct fd_context *ctx, const struct pipe_draw_info *info,
++                  struct fd_draw_seg_recorder *rec)
+    assert_dt
+ {
+    struct fd6_context *fd6_ctx = fd6_context(ctx);
++
++   if (fd_perf_on())
++      fd_perf_progs++;
++
+    struct ir3_cache_key key = {
+          .vs = (struct ir3_shader_state *)ctx->prog.vs,
+          .gs = (struct ir3_shader_state *)ctx->prog.gs,
+@@ -288,12 +335,19 @@
+       }
+    }
+ 
++   fd_seg_mark(rec, "prog_key");
++
+    ir3_fixup_shader_state(&ctx->base, &key.key);
++   fd_seg_mark(rec, "prog_fixup");
+ 
+    if (ctx->gen_dirty & BIT(FD6_GROUP_PROG)) {
++      if (fd_perf_on())
++         fd_perf_variants++;
+       struct ir3_program_state *s = ir3_cache_lookup(
+             ctx->shader_cache, &key, &ctx->debug);
++      fd_seg_mark(rec, "prog_lookup");
+       fd6_ctx->prog = fd6_program_state(s);
++      fd_seg_mark(rec, "prog_variant");
+    }
+ 
+    return fd6_ctx->prog;
+@@ -315,6 +369,31 @@
+    }
+ }
+ 
++/* Segments of draw_vbos<>, read with the wall clock only. Each stamp used to read this thread's CPU
++ * time (thread_info) and the process's fault count (getrusage) as well, eight of each per draw, and
++ * those calls cost more than the draw (kernel-12377-cmd36-bo10). */
++struct fd_draw_stamp {
++   uint64_t wall;
++};
++
++static struct fd_draw_stamp
++fd_draw_stamp_take(void)
++{
++   return (struct fd_draw_stamp){ fd_perf_us() };
++}
++
++static void
++fd_draw_seg_say(const char *what, const struct fd_draw_stamp *began, const struct fd_draw_stamp *ended)
++{
++   uint64_t wall = ended->wall - began->wall;
++
++   /* 50,000 microseconds of the clock fd_perf_us reads, now real microseconds. */
++   if (wall > 50000) {
++      printf("fd draw seg slow: %s wall %llu us\n", what, (unsigned long long) wall);
++      fflush(stdout);
++   }
++}
++
+ template <chip CHIP, fd6_pipeline_type PIPELINE, draw_type DRAW>
+ static void
+ draw_vbos(struct fd_context *ctx, const struct pipe_draw_info *info,
+@@ -325,9 +404,70 @@
+           unsigned index_offset)
+    assert_dt
+ {
++   static uint64_t fd_draw_vbos_calls;
++
+    struct fd6_context *fd6_ctx = fd6_context(ctx);
+    struct fd6_emit emit;
++   fd6_emit_section emit_section(ctx);
+ 
++   {
++      static const char *skip;
++      static int skip_ready;
++      if (!skip_ready) {
++         skip = getenv("ANNIBALE_SKIP_DRAW");
++         skip_ready = 1;
++      }
++      if (skip && skip[0] && ctx->prog.fs) {
++         struct ir3_shader *fsh = ir3_get_shader((struct ir3_shader_state *)ctx->prog.fs);
++         if (fsh && fsh->nir && fsh->nir->info.name && strstr(fsh->nir->info.name, skip))
++            return;
++      }
++   }
++
++   /* The state emission between here and the first draw_emit is where the sleeps measured so far
++    * have to be: the three segments after the emit printed nothing while this function's own span
++    * printed on every slow draw. The counter says the probe ran at all, which a threshold alone
++    * cannot. */
++   struct fd_draw_stamp entry = fd_draw_stamp_take();
++   bool state_said = false;
++
++   /* A cursor over the state emission, advanced after every call that stands on its own. Which calls
++    * those are follows the code rather than a list written here, so a branch that changes the count
++    * changes the line and not the probe. Wall clock only: cpu and flt already ride on the state
++    * line, and eight of each would bury the number that matters. */
++   struct fd_draw_state_seg segs[20];
++   unsigned seg_count = 0;
++   uint64_t cursor = entry.wall;
++   struct fd_draw_seg_recorder rec = { segs, &seg_count, &cursor };
++
++   auto mark = [&](const char *name) {
++      uint64_t now = fd_perf_us();
++
++      if (seg_count < 20) {
++         segs[seg_count].name = name;
++         segs[seg_count].us = now - cursor;
++         seg_count++;
++      }
++      cursor = now;
++   };
++
++   auto say_state = [&]() {
++      uint64_t total = cursor - entry.wall;
++
++      if (total > 50000) {
++         printf("fd draw state segs: total %llu us;", (unsigned long long) total);
++         for (unsigned i = 0; i < seg_count; i++)
++            printf(" %s %llu", segs[i].name, (unsigned long long) segs[i].us);
++         printf("\n");
++         fflush(stdout);
++      }
++   };
++
++   if (++fd_draw_vbos_calls % 1000 == 0) {
++      printf("fd draw vbos calls %llu\n", (unsigned long long) fd_draw_vbos_calls);
++      fflush(stdout);
++   }
++
+    emit.ctx = ctx;
+    emit.info = info;
+    emit.indirect = indirect;
+@@ -353,6 +493,7 @@
+    if ((PIPELINE == NO_TESS_GS) && !is_indirect(DRAW)) {
+       fd6_vsc_update_sizes(ctx->batch, info, &draws[0]);
+    }
++   mark("vsc_sizes");
+ 
+    /* If PROG state (which will mark PROG_KEY dirty) or any state that the
+     * key depends on, is dirty, then we actually need to construct the shader
+@@ -360,28 +501,128 @@
+     * Otherwise we can just use the previous prog state.
+     */
+    if (unlikely(ctx->gen_dirty & BIT(FD6_GROUP_PROG_KEY))) {
+-      emit.prog = get_program_state<PIPELINE>(ctx, info);
++      fd_active_rec = &rec;
++      emit.prog = get_program_state<PIPELINE>(ctx, info, &rec);
++      fd_active_rec = NULL;
+    } else {
+       emit.prog = fd6_ctx->prog;
+    }
++   mark("prog_state");
+ 
++   if (fd_perf_on())
++      fd_perf_current.prog = fd_perf_us();
++
+    /* bail if compile failed: */
+    if (!emit.prog)
+       return;
+ 
+    fixup_draw_state(ctx, &emit);
++   mark("fixup_state");
+ 
+    /* *after* fixup_shader_state(): */
+    emit.dirty_groups = ctx->gen_dirty;
++   {
++      static int alldirty = -1;
++      if (alldirty < 0) {
++         const char *e = getenv("ANNIBALE_ALLDIRTY");
++         alldirty = e && e[0] == '1';
++      }
++      if (alldirty)
++         emit.dirty_groups = ctx->gen_all_dirty;
++   }
+ 
+    emit.vs = fd6_emit_get_prog(&emit)->vs;
+    if (PIPELINE == HAS_TESS_GS) {
+       emit.hs = fd6_emit_get_prog(&emit)->hs;
+       emit.ds = fd6_emit_get_prog(&emit)->ds;
+       emit.gs = fd6_emit_get_prog(&emit)->gs;
++   } else {
++      emit.hs = NULL;
++      emit.ds = NULL;
++      emit.gs = NULL;
+    }
+    emit.fs = fd6_emit_get_prog(&emit)->fs;
+ 
++   annibale_fs_dump_flush();
++
++   {
++      static int dumptex = -1;
++      if (dumptex < 0) {
++         const char *e = getenv("ANNIBALE_DUMP_TEX");
++         dumptex = e && e[0] == '1';
++      }
++      const char *nm = (emit.fs && emit.fs->shader && emit.fs->shader->nir &&
++                        emit.fs->shader->nir->info.name) ?
++                       emit.fs->shader->nir->info.name : NULL;
++      if (dumptex && nm && strstr(nm, "glass_background_no_bleed_lph")) {
++         static uint64_t seen_sig[32];
++         static int seen_n;
++         struct pipe_framebuffer_state *pfb = &ctx->batch->framebuffer;
++         struct fd_texture_stateobj *ts = &ctx->tex[MESA_SHADER_FRAGMENT];
++         struct fd_constbuf_stateobj *csb = &ctx->constbuf[MESA_SHADER_FRAGMENT];
++         uint64_t sig = 1469598103934665603ull;
++         for (unsigned i = 0; i < 8; i++) {
++            struct pipe_sampler_view *sv = ts->textures[i];
++            uint64_t v = sv && sv->texture ? (uint64_t)(uintptr_t)sv->texture : 0;
++            sig = (sig ^ v) * 1099511628211ull;
++            if (csb->cb[i].buffer || csb->cb[i].user_buffer) {
++               sig = (sig ^ (uint64_t)(uintptr_t)csb->cb[i].buffer) * 1099511628211ull;
++               sig = (sig ^ (uint64_t)(uintptr_t)csb->cb[i].user_buffer) * 1099511628211ull;
++            }
++         }
++         sig ^= (uint64_t)(int)emit.fs->fb_read | ((uint64_t)(int)emit.fs->bindless_ibo << 1);
++         bool seen = false;
++         for (int k = 0; k < seen_n; k++)
++            if (seen_sig[k] == sig) seen = true;
++         if (!seen) {
++            if (seen_n < 32) seen_sig[seen_n++] = sig;
++            printf("annibale: glasstex %s fb_read %d bindless_ibo %d\n",
++                   nm, (int)emit.fs->fb_read, (int)emit.fs->bindless_ibo);
++            for (unsigned i = 0; i < 8; i++) {
++               struct pipe_sampler_view *sv = ts->textures[i];
++               if (sv && sv->texture) {
++                  struct fd_resource *r = fd_resource(sv->texture);
++                  printf("annibale: glasstex   tex%u fmt %u %ux%u rsc %p bo %p\n", i,
++                         (unsigned)sv->format, sv->texture->width0, sv->texture->height0,
++                         (void *)sv->texture, r ? (void *)r->bo : NULL);
++               } else {
++                  printf("annibale: glasstex   tex%u none\n", i);
++               }
++            }
++            for (unsigned i = 0; i < 8; i++) {
++               struct pipe_constant_buffer *cb = &csb->cb[i];
++               if (cb->buffer || cb->user_buffer) {
++                  struct fd_resource *r = cb->buffer ? fd_resource(cb->buffer) : NULL;
++                  printf("annibale: glasstex   ubo%u en %d buf %p bo %p size %u user %p\n", i,
++                         (int)!!(csb->enabled_mask & (1u << i)), (void *)cb->buffer,
++                         r ? (void *)r->bo : NULL, cb->buffer_size, cb->user_buffer);
++               }
++            }
++            if (ctx->blend) {
++               const struct pipe_blend_state *bl = ctx->blend;
++               for (unsigned i = 0; i < 2; i++) {
++                  const struct pipe_rt_blend_state *rt = &bl->rt[i];
++                  printf("annibale: glasstex   blend%u en %d rgb f%u s%u d%u alpha f%u s%u d%u mask %x\n",
++                         i, (int)rt->blend_enable, rt->rgb_func, rt->rgb_src_factor,
++                         rt->rgb_dst_factor, rt->alpha_func, rt->alpha_src_factor,
++                         rt->alpha_dst_factor, rt->colormask);
++               }
++               printf("annibale: glasstex   blend dither %d a2c %d a2one %d coh %d\n",
++                      (int)bl->dither, (int)bl->alpha_to_coverage, (int)bl->alpha_to_one,
++                      (int)bl->blend_coherent);
++            }
++            struct fd_resource *c0 = pfb->nr_cbufs > 0 ? fd_resource(pfb->cbufs[0].texture) : NULL;
++            struct fd_resource *c1 = pfb->nr_cbufs > 1 ? fd_resource(pfb->cbufs[1].texture) : NULL;
++            printf("annibale: glasstex   cbuf0 rsc %p bo %p cbuf1 rsc %p bo %p\n",
++                   pfb->nr_cbufs > 0 ? (void *)pfb->cbufs[0].texture : NULL,
++                   c0 ? (void *)c0->bo : NULL,
++                   pfb->nr_cbufs > 1 ? (void *)pfb->cbufs[1].texture : NULL,
++                   c1 ? (void *)c1->bo : NULL);
++            fflush(stdout);
++         }
++      }
++   }
++
+    if (emit.prog->needs_driver_params || fd6_ctx->has_dp_state) {
+       emit.draw = &draws[0];
+       emit.dirty_groups |= BIT(FD6_GROUP_DRIVER_PARAMS);
+@@ -401,7 +642,8 @@
+       ctx->stats.fs_regs += ir3_shader_halfregs(emit.fs);
+    }
+ 
+-   fd_cs cs(ctx->batch->draw);
++   fd_cs cs(fd_batch_draw_probe(ctx->batch, "fd6_draw"));
++   mark("cs_begin");
+ 
+    struct CP_DRAW_INDX_OFFSET_0 draw0 = {
+       .prim_type = ctx->screen->primtypes[info->mode],
+@@ -471,8 +713,13 @@
+       }
+    }
+ 
++   if (fd_perf_on())
++      fd_perf_current.emit0 = fd_perf_us();
+    if (emit.dirty_groups)
+       fd6_emit_3d_state<PIPELINE, CHIP>(cs, &emit);
++   mark("emit_3d_state");
++   if (fd_perf_on())
++      fd_perf_current.emit1 = fd_perf_us();
+ 
+    /* All known firmware versions do not wait for WFI's with CP_DRAW_AUTO.
+     * Plus, for the common case where the counter buffer is written by
+@@ -488,6 +735,99 @@
+        DRAW == DRAW_INDIRECT_OP_INDIRECT_COUNT)
+       ctx->batch->barrier |= FD6_WAIT_FOR_ME;
+ 
++   /* Darwin on annibale: a draw that reads the framebuffer reads it through
++    * UCHE.  Among primitives drawn with FLUSH_PER_OVERLAP the hardware sees
++    * to it that they read what the ones before them wrote, but it knows
++    * nothing of what was drawn before that mode was on: the first triangle
++    * to read the framebuffer after a draw that did not, read (with GMEM)
++    * pixels of another tile.  Seen on a642l with CoreAnimation, which draws
++    * a label's shadow that way over icons drawn the ordinary way: the first
++    * triangle of each such quad was wrong, the second right.  A CCU colour
++    * flush before the draw mends it, and so does a UCHE invalidate alone;
++    * the first such draw gets both, as a framebuffer barrier would give.
++    * On a8xx (a830, annibale) the read also goes through CCHE: with only
++    * those two, the first triangle still showed pixels of the other GMEM
++    * bin, until CCHE was invalidated as well.
++    */
++   {
++      const char *dump = getenv("ANNIBALE_DUMP_DRAWS");
++      if (dump && dump[0] == '1') {
++         static uint64_t seen_hashes[65536];
++         const char *name =
++            (emit.fs->shader && emit.fs->shader->nir &&
++             emit.fs->shader->nir->info.name) ? emit.fs->shader->nir->info.name : "?";
++         struct pipe_scissor_state *sc = fd_context_get_scissor(ctx);
++         char key[176];
++         snprintf(key, sizeof(key),
++                  "%s fb%d sa%d c%u m%u n%u sc %u,%u-%u,%u pfb %ux%u cbufs %d",
++                  name, (int)emit.fs->fb_read, (int)ctx->rasterizer->scissor,
++                  (unsigned)draws[0].count,
++                  (unsigned)info->mode, (unsigned)info->instance_count,
++                  sc ? sc->minx : 0, sc ? sc->miny : 0,
++                  sc ? sc->maxx : 0, sc ? sc->maxy : 0,
++                  ctx->batch->framebuffer.width, ctx->batch->framebuffer.height,
++                  ctx->batch->framebuffer.nr_cbufs);
++         uint64_t h = 1469598103934665603ull;
++         for (const char *p = key; *p; p++)
++            h = (h ^ (unsigned char)*p) * 1099511628211ull;
++         if (h == 0) h = 1;
++         unsigned slot = (unsigned)(h & 65535);
++         bool seen = false;
++         for (unsigned probe = 0; probe < 64; probe++) {
++            uint64_t v = seen_hashes[(slot + probe) & 65535];
++            if (v == h) { seen = true; break; }
++            if (v == 0) { seen_hashes[(slot + probe) & 65535] = h; break; }
++         }
++         if (!seen) {
++            printf("annibale: draw %s\n", key);
++            fflush(stdout);
++         }
++      }
++   }
++
++   {
++      static int dumpall = -1;
++      if (dumpall < 0) {
++         const char *e = getenv("ANNIBALE_DUMP_ALL");
++         dumpall = e && e[0] == '1';
++      }
++      if (dumpall && ctx->batch->framebuffer.width == 1320) {
++         static uint64_t dcnt;
++         const char *name =
++            (emit.fs->shader && emit.fs->shader->nir &&
++             emit.fs->shader->nir->info.name) ? emit.fs->shader->nir->info.name : "?";
++         struct pipe_scissor_state *sc = fd_context_get_scissor(ctx);
++         printf("annibale: draw %llu b%u %s fb%d sa%d c%u m%u n%u sc %u,%u-%u,%u dg %x fbf %d coh %d\n",
++                (unsigned long long)++dcnt, ctx->batch->seqno, name,
++                (int)emit.fs->fb_read, (int)ctx->rasterizer->scissor,
++                (unsigned)draws[0].count, (unsigned)info->mode,
++                (unsigned)info->instance_count,
++                sc ? sc->minx : 0, sc ? sc->miny : 0,
++                sc ? sc->maxx : 0, sc ? sc->maxy : 0,
++                (unsigned)emit.dirty_groups,
++                (int)emit.fs->fs.uses_fbfetch_output,
++                (int)(ctx->blend && (ctx->blend->blend_coherent || emit.fs->fs.fbfetch_coherent)));
++         fflush(stdout);
++      }
++   }
++
++   {
++      static int fbflush = -1;
++      if (fbflush < 0) {
++         const char *e = getenv("ANNIBALE_FBFLUSH");
++         fbflush = e && e[0] == '1';
++      }
++      if (unlikely(emit.fs->fb_read) && (fbflush || !ctx->batch->prev_draw_read_fb)) {
++         if (CHIP >= A8XX)
++            ctx->batch->barrier |= FD6_FLUSH_CCU_COLOR | FD6_INVALIDATE_CACHE | FD6_INVALIDATE_CCHE;
++         else if (fbflush)
++            ctx->batch->barrier |= FD6_FLUSH_CCU_COLOR | FD6_INVALIDATE_CACHE;
++         else
++            ctx->batch->barrier |= FD6_FLUSH_CCU_COLOR;
++      }
++   }
++   ctx->batch->prev_draw_read_fb = emit.fs->fb_read;
++
+    fd6_barrier_flush<CHIP>(cs, ctx->batch);
+ 
+    if (is_indirect(DRAW)) {
+@@ -508,8 +848,21 @@
+          draw_emit_indirect<DRAW>(cs, &draw0, info, indirect, index_offset, dst_offset_dp);
+       }
+    } else {
+-      draw_emit<DRAW>(cs, &draw0, info, &draws[0], index_offset);
++      if (!state_said) {
++         struct fd_draw_stamp now = fd_draw_stamp_take();
+ 
++         say_state();
++         fd_draw_seg_say("state", &entry, &now);
++         state_said = true;
++      }
++      {
++         struct fd_draw_stamp began = fd_draw_stamp_take(), ended;
++
++         draw_emit<DRAW>(cs, &draw0, info, &draws[0], index_offset);
++         ended = fd_draw_stamp_take();
++         fd_draw_seg_say("emit", &began, &ended);
++      }
++
+       if (unlikely(num_draws > 1)) {
+ 
+          /*
+@@ -547,16 +900,44 @@
+ 
+             assert(!index_offset); /* handled by util_draw_multi() */
+ 
+-            draw_emit<DRAW>(cs, &draw0, info, &draws[i], 0);
++            if (!state_said) {
++               struct fd_draw_stamp now = fd_draw_stamp_take();
++
++               say_state();
++               fd_draw_seg_say("state", &entry, &now);
++               state_said = true;
++            }
++            {
++               struct fd_draw_stamp began = fd_draw_stamp_take(), ended;
++
++               draw_emit<DRAW>(cs, &draw0, info, &draws[i], 0);
++               ended = fd_draw_stamp_take();
++               fd_draw_seg_say("emit", &began, &ended);
++            }
+          }
+ 
+          ctx->last.index_start = last_index_start;
+       }
+    }
+ 
+-   flush_streamout<CHIP>(ctx, cs, &emit);
++   if (fd_perf_on())
++      fd_perf_current.draw = fd_perf_us();
+ 
+-   fd_context_all_clean(ctx);
++   {
++      struct fd_draw_stamp began = fd_draw_stamp_take(), ended;
++
++      flush_streamout<CHIP>(ctx, cs, &emit);
++      ended = fd_draw_stamp_take();
++      fd_draw_seg_say("streamout", &began, &ended);
++   }
++
++   {
++      struct fd_draw_stamp began = fd_draw_stamp_take(), ended;
++
++      fd_context_all_clean(ctx);
++      ended = fd_draw_stamp_take();
++      fd_draw_seg_say("allclean", &began, &ended);
++   }
+ }
+ 
+ template <chip CHIP, fd6_pipeline_type PIPELINE>
+@@ -569,6 +950,15 @@
+               unsigned index_offset)
+    assert_dt
+ {
++   /* The segment from fd_draw_vbo's entry to this function measured under 20 ms on every draw of a
++    * round whose caller reported 667, 469 and 417 ms, so the time is in here: the dispatch below,
++    * and then draw_vbos<> itself. Three points, taken only while the window is on. No binding count
++    * is reachable at this level -- the groups are bound inside draw_vbos<> -- hence the 0. */
++   uint64_t began = fd_perf_on() ? fd_perf_us() : 0;
++   /* Taken one statement later: the dispatch is a branch on indirect and a template call, so `pre`
++    * reads as 0 and its only job is to say so. */
++   uint64_t dispatched = began != 0 ? fd_perf_us() : 0;
++
+    /* Non-indirect case is where we are more likely to see a high draw rate: */
+    if (likely(!indirect)) {
+       if (info->index_size) {
+@@ -594,6 +984,18 @@
+       draw_vbos<CHIP, PIPELINE, DRAW_INDIRECT_OP_NORMAL>(
+             ctx, info, drawid_offset, indirect, draws, num_draws, index_offset);
+    }
++
++   if (began != 0) {
++      uint64_t ended = fd_perf_us();
++      uint64_t pre = dispatched - began;
++      uint64_t post = ended - dispatched;
++
++      /* 50 ms of real microseconds, the same threshold as the lines around it. */
++      if (pre > 50000 || post > 50000)
++         printf("fd6 inner slow: pre %llu post %llu total %llu us (binds %u)\n",
++                (unsigned long long)pre, (unsigned long long)post, (unsigned long long)(ended - began),
++                0u);
++   }
+ }
+ 
+ template <chip CHIP>
+@@ -631,6 +1033,8 @@
+    struct pipe_framebuffer_state *pfb = &ctx->batch->framebuffer;
+    struct fd_batch_subpass *subpass = ctx->batch->subpass;
+    unsigned color_buffers = buffers >> 2;
++   bool cleared_with_blitter = false;
++   bool lrz_clear = do_lrz_clear(ctx, buffers);
+ 
+    if (pfb->samples > 1) {
+       /* we need to do multisample clear on 3d pipe, so fallback to u_blitter.
+@@ -639,6 +1043,7 @@
+        * LRZ state as valid *after* the fallback clear.
+        */
+       fd_blitter_clear(&ctx->base, (unsigned)buffers, color, depth, stencil);
++      cleared_with_blitter = true;
+    }
+ 
+    /* If we are clearing after draws, split out a new subpass:
+@@ -647,28 +1052,39 @@
+       /* If we won't be able to do any fast-clears, avoid pointlessly
+        * splitting out a new subpass:
+        */
+-      if (pfb->samples > 1 && !do_lrz_clear(ctx, buffers))
++      if (pfb->samples > 1 && !lrz_clear)
+          return true;
+ 
+       subpass = fd_batch_create_subpass(ctx->batch);
++      if (!subpass) {
++         if (!cleared_with_blitter)
++            fd_blitter_clear(&ctx->base, (unsigned)buffers, color, depth,
++                             stencil);
++         return true;
++      }
+ 
+       /* If doing an LRZ clear, replace the existing LRZ buffer with a
+        * freshly allocated one so that we have valid LRZ state for the
+        * new pass.  Otherwise unconditional writes to the depth buffer
+        * would cause LRZ state to be invalid.
+        */
+-      if (do_lrz_clear(ctx, buffers)) {
++      if (lrz_clear) {
+          struct fd_resource *zsbuf = fd_resource(pfb->zsbuf.texture);
++         struct fd_bo *lrz = fd_bo_new(ctx->screen->dev, fd_bo_size(zsbuf->lrz),
++                                       FD_BO_NOMAP, "lrz");
+ 
+-         fd_bo_del(subpass->lrz);
+-         subpass->lrz = fd_bo_new(ctx->screen->dev, fd_bo_size(zsbuf->lrz),
+-                                  FD_BO_NOMAP, "lrz");
+-         fd_bo_del(zsbuf->lrz);
+-         zsbuf->lrz = fd_bo_ref(subpass->lrz);
++         if (lrz) {
++            fd_bo_del(subpass->lrz);
++            subpass->lrz = lrz;
++            fd_bo_del(zsbuf->lrz);
++            zsbuf->lrz = fd_bo_ref(subpass->lrz);
++         } else {
++            lrz_clear = false;
++         }
+       }
+    }
+ 
+-   if (do_lrz_clear(ctx, buffers)) {
++   if (lrz_clear) {
+       struct fd_resource *zsbuf = fd_resource(pfb->zsbuf.texture);
+ 
+       zsbuf->lrz_valid = true;

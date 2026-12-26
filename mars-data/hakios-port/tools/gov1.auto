@@ -1,0 +1,18 @@
+wait 3
+battery 20
+shot gov1-home
+cmd sysctl kern.hakios.gpu_speed_mhz sysctl kern.hakios.gpu_busy_permille sysctl kern.hakios.gpu_speed_changes
+cmd sysctl kern.hakios.policy0_mhz sysctl kern.hakios.policy0_min_mhz sysctl kern.hakios.policy0_max_mhz
+cmd sysctl kern.hakios.policy0_rows sysctl kern.hakios.policy0_cores sysctl kern.hakios.policy4_mhz
+cmd sysctl kern.hakios.policy4_min_mhz sysctl kern.hakios.policy4_max_mhz sysctl kern.hakios.policy4_rows
+cmd sysctl kern.hakios.policy4_cores sysctl kern.hakios.policy7_mhz sysctl kern.hakios.policy7_min_mhz
+cmd sysctl kern.hakios.policy7_max_mhz sysctl kern.hakios.policy7_rows sysctl kern.hakios.policy7_cores
+cmd sysctl hw.thermal.cpu0_temp sysctl hw.thermal.cpu1_temp sysctl hw.thermal.cpu2_temp
+cmd sysctl hw.thermal.gpu_temp sysctl hw.thermal.gpu_temp0 sysctl hw.thermal.gpu_temp1
+cmd sysctl hw.thermal.battery_temp sysctl kern.hakios.battery_temperature_c sysctl kern.hakios.gpu_temp_c
+cmd sysctl kern.hakios.gpu_temp2_c sysctl kern.hakios.gpu_thermal_limit_mhz sysctl kern.hakios.battery_soc
+wait 10
+cmd sysctl kern.hakios.gpu_speed_mhz sysctl kern.hakios.gpu_busy_permille sysctl kern.hakios.gpu_speed_changes
+cmd sysctl kern.hakios.policy0_mhz sysctl kern.hakios.policy4_mhz sysctl kern.hakios.policy7_mhz
+shot gov1-idle
+log gov1-idle

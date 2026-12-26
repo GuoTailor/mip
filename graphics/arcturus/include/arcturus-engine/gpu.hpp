@@ -33,6 +33,7 @@ enum Request : uint32_t {
     kWaitFence = 0x47,
     kSubmitQueueNew = 0x4a,
     kSubmitQueueClose = 0x4b,
+    kHakiosHost = 0x7c,       // hakios's own (BoardGPU.cpp hostBuffer): pages of the caller's own memory as a buffer (Metal's no-copy buffers)
     kHakiosSurface = 0x7e,   // hakios's own (hakios.gpu.cpp surfaceBuffer): an IOSurface's memory as a buffer, by the surface's ID
 };
 
@@ -60,12 +61,15 @@ struct DrmGemClose { uint32_t handle, pad; };
 // (whole pages), OFFSET where the pixels start in it, ROW_BYTES, and the surface's WIDTH, HEIGHT, PIXEL_FORMAT (a
 // FourCC, 'BGRA' and so on) and PLANES
 struct HakiosSurface { uint32_t surface, handle; uint64_t size; uint32_t offset, rowBytes, width, height, pixelFormat, planes; };
+// struct hakios_host (BoardGPU.cpp): ADDRESS and BYTES of the caller's memory (whole pages, 4 KB aligned); back: HANDLE; FLAGS MSM_BO_GPU_READONLY or 0
+struct HakiosHost { uint64_t address, bytes; uint32_t handle, flags; };
 constexpr uint32_t kHakiosDescribe = 0xffffffffu;
 
 static_assert(sizeof(MsmParam) == 24 && sizeof(MsmGemNew) == 16 && sizeof(MsmGemInfo) == 24, "msm_drm.h layout");
 static_assert(sizeof(MsmSubmitCmd) == 32 && sizeof(MsmSubmitBo) == 16 && sizeof(MsmGemSubmit) == 72, "msm_drm.h layout");
 static_assert(sizeof(MsmWaitFence) == 32, "msm_drm.h layout");
 static_assert(sizeof(HakiosSurface) == 40, "hakios.gpu.cpp layout");
+static_assert(sizeof(HakiosHost) == 24, "BoardGPU.cpp hakios_host layout");
 
 // what the kernel says of an IOSurface whose memory became a buffer
 struct SurfaceInfo {
@@ -74,7 +78,7 @@ struct SurfaceInfo {
 };
 
 // GET_PARAM's numbers (msm_drm.h's MSM_PARAM_*), the ones the kernel answers. GPU_ID is 0 there: the chip id says
-// what the GPU is, 0x06030500 (dt qcom,chipid, an A635-family part, "Adreno 7c+ Gen 3" to Mesa) with the phone's
+// what the GPU is, 0x06060001 (dt qcom,chipid, an Adreno 660v2, GPUId(660) to Mesa) with the phone's
 // speed bin in the word above it. FAULTS counts the GPU's resets after hangs (boot-arg gpu_recover=1): a submission
 // that completes after the count rose was given up by a reset, not run (command.cpp uses it that way).
 enum : uint32_t {
@@ -149,6 +153,7 @@ private:
     bool owned_ = true;   // false: another Bo owns the handle (Gpu::disown / pooled)
     bool counted_ = false;   // in Gpu::allocatedBytes: memory this driver asked for (not an IOSurface's)
     bool poolable_ = false;  // true for Bo allocated via newBo (eligible for Gpu pool reuse)
+    bool host_ = false;      // true for Bo allocated via newHostBo: cpu_ is the caller's own address, not a driver mapping to unmap
 };
 
 struct BoUse {
@@ -182,7 +187,7 @@ public:
 
     // what the driver says about the GPU (kParam...): 0 and *value, or an errno
     int param(uint32_t which, uint64_t* value);
-    // the chip id without the speed bin above it: 0x06030500 on the phone, 0 if the driver does not say
+    // the chip id without the speed bin above it: 0x06060001 on the phone, 0 if the driver does not say
     uint32_t chipId();
     // how many times the kernel has reset a hung GPU in this run (0 when it cannot say)
     uint64_t faults();
@@ -192,6 +197,10 @@ public:
 
     // a buffer of SIZE bytes (rounded up to a page), its GPU address and its mapping; nullptr with *error set
     std::unique_ptr<Bo> newBo(uint64_t size, uint32_t flags, int* error, bool zero = true, bool* reused = nullptr);
+    // the caller's own pages (ADDRESS, BYTES whole 4 KB pages) as a buffer: the kernel wires them into the GPU's address space
+    // (kHakiosHost, BoardGPU.cpp hostBuffer) and pushes them out of the processor's cache before every submission that names
+    // them. The Bo's cpu() is ADDRESS itself; closing it gives the pages back (the caller's memory is not copied or moved).
+    std::unique_ptr<Bo> newHostBo(uint64_t address, uint64_t bytes, uint32_t flags, int* error);
     // the bytes of every Bo newBo made and that is still the GPU's: MTLDevice's currentAllocatedSize, which a game
     // sizes what it keeps resident by (Resident Evil 4 asks)
     uint64_t allocatedBytes() const { return allocated_.load(std::memory_order_relaxed); }

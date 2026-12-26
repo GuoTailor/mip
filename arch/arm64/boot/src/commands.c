@@ -1,22 +1,81 @@
 /* Part of the loader (included by loader.c, not compiled alone): the commands taken over USB. */
+
+/*
+ * "oem sh TEXT": hand TEXT to the running kernel's mailbox, where a userland agent (rwtouch
+ * server) finds it through kern.hakios.hostcmd. The text goes in before the sequence number,
+ * which is what the kernel's reader checks. The reply is the new number so the host can find
+ * the output that belongs to it.
+ */
+static void
+oem_shell(const char *text)
+{
+	struct kernel_live *live = (struct kernel_live *)(uintptr_t)running_live;
+	uint64_t n = 0, seq;
+	char reply[24];
+
+	if (live == NULL) {
+		fb_reply("FAIL", "no kernel is running");
+		return;
+	}
+	if (live->magic2 != KERNEL_LIVE_MAGIC2 || live->magic3 != KERNEL_LIVE_MAGIC3 ||
+	    live->magic4 != KERNEL_LIVE_MAGIC4 || live->magic5 != KERNEL_LIVE_MAGIC5) {
+		fb_reply("FAIL", "this kernel has no command mailbox");
+		return;
+	}
+	while (text[n] != 0) {
+		if (n == sizeof(live->cmd) - 1) {
+			fb_reply("FAIL", "command longer than 119 characters");
+			return;
+		}
+		n++;
+	}
+	for (uint64_t i = 0; i <= n; i++) {
+		live->cmd[i] = text[i];
+	}
+	__asm__ volatile ("dmb ish" ::: "memory");
+	live->cmd_seq = live->cmd_seq + 1;
+	seq = live->cmd_seq;
+	format_into(reply, sizeof(reply), "%d", seq);
+	/* fastboot prints an INFO line as "(bootloader) N" and drops the text of an OKAY to an oem command */
+	fb_reply("INFO", reply);
+	fb_reply("OKAY", reply);
+}
+
 static void
 fb_command(char *cmd)
 {
 	int busy = running_live != NULL;
 
 	host_last_cmd = READ_SYSREG(CNTVCT_EL0);
+	menu_host_command(cmd);
 
 	{
 		if (busy && (starts_with(cmd, "oem ramdisk") || starts_with(cmd, "download:") || starts_with(cmd, "oem run") ||
 		    starts_with(cmd, "oem selftest") || starts_with(cmd, "oem hang") || starts_with(cmd, "oem recording") ||
 		    starts_with(cmd, "oem sound") || starts_with(cmd, "oem clearscreen") || starts_with(cmd, "oem memmap"))) {
 			fb_reply("FAIL", "a kernel is running (oem stop ends it)");
+		} else if (starts_with(cmd, "oem recovery")) {
+			(void)menu_enter_fastboot();
+			fb_reply("OKAY", "");
+		} else if (starts_with(cmd, "oem android") && !busy) {
+			const char *err = menu_slot_set_active_other();
+
+			if (err != NULL) {
+				fb_reply("FAIL", err);
+			} else {
+				fb_reply("OKAY", "");
+				BS->stall(200000);
+				flush_log();
+				reboot();
+			}
 		} else if (starts_with(cmd, "oem stop")) {
 			/* the kernel looks at this once a second and comes back as it does when its time is up */
 			if (busy) {
 				((struct kernel_live *)(uintptr_t)running_live)->stop = 1;
 			}
 			fb_reply("OKAY", "");
+		} else if (starts_with(cmd, "oem sh ")) {
+			oem_shell(cmd + 7);
 		} else if (starts_with(cmd, "getvar:")) {
 			const char *var = cmd + 7;
 			if (str_eq(var, "product")) {
@@ -39,6 +98,22 @@ fb_command(char *cmd)
 				fb_reply("OKAY", size);
 			} else if (str_eq(var, "result")) {
 				fb_reply("OKAY", last_result);
+			} else if (str_eq(var, "boot-menu")) {
+				/* "active": result says idle, yet the menu is drawing and will boot on its own */
+				fb_reply("OKAY", menu_boot_active() ? "active" : "off");
+			} else if (str_eq(var, "current-slot")) {
+				char slot[2] = { loader_slot ? loader_slot : 'a', 0 };
+				fb_reply("OKAY", slot);
+			} else if (str_eq(var, "battery")) {
+				/* soc_percent, voltage_mv, current_ma, charging (0/1), from the loader's charger cache */
+				char b[80], soc[16], cur[16];
+				int sv = charger_shared.soc_percent, iv = charger_shared.current_ma;
+
+				format_into(soc, sizeof(soc), "%s%d", sv < 0 ? "-" : "", (uint64_t)(sv < 0 ? -sv : sv));
+				format_into(cur, sizeof(cur), "%s%d", iv < 0 ? "-" : "", (uint64_t)(iv < 0 ? -iv : iv));
+				format_into(b, sizeof(b), "%s %d %s %d", soc, (uint64_t)(uint32_t)charger_shared.voltage_mv, cur,
+				    (uint64_t)((charger_shared.flags & LOADER_BATTERY_CHARGING) != 0));
+				fb_reply("OKAY", b);
 			} else if (str_eq(var, "screen") && SCREEN.base != 0) {
 				/* width height bytes-per-row */
 				char geom[64];
@@ -364,6 +439,47 @@ fb_command(char *cmd)
 			   log (then "oem log" and fetch it) -- for choosing where the Darwin system image can live */
 			log_len = 0;
 			ufs_survey();
+			fb_reply("OKAY", "");
+		} else if (starts_with(cmd, "oem setslot ") && !busy) {
+			const char *slot = cmd + 12;
+
+			if ((slot[0] != 'a' && slot[0] != 'b') || slot[1] != 0) {
+				fb_reply("FAIL", "oem setslot a|b");
+			} else if (!menu_slot_apply_active(slot[0])) {
+				fb_reply("FAIL", "slot GPT update failed");
+			} else {
+				const char *err = menu_ufs_boot_lun_set(slot[0]);
+
+				if (err != NULL) {
+					fb_reply("FAIL", err);
+				} else {
+					fb_reply("OKAY", "");
+				}
+			}
+		} else if (starts_with(cmd, "oem rawdisk ") && !busy) {
+			char name[40];
+			unsigned k = 0;
+			const char *c = cmd + 12;
+			uint64_t lba = 0, count = 0;
+			const char *err;
+
+			while (*c != 0 && *c != ' ' && k + 1 < sizeof(name)) {
+				name[k++] = *c++;
+			}
+			name[k] = 0;
+			while (*c == ' ') c++;
+			lba = parse_number(c, 16);
+			while (*c != 0 && *c != ' ') c++;
+			while (*c == ' ') c++;
+			count = parse_number(c, 16);
+			err = menu_rawdisk_stage(name, lba, count);
+			if (err != NULL) {
+				fb_reply("FAIL", err);
+			} else {
+				fb_reply("OKAY", "");
+			}
+		} else if (starts_with(cmd, "oem slots") && !busy) {
+			menu_slot_debug();
 			fb_reply("OKAY", "");
 		} else if (starts_with(cmd, "oem memmap")) {
 			/* the firmware's memory map into the log (then "oem log" and fetch it) */

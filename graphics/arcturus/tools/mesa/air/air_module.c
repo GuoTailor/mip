@@ -52,6 +52,9 @@ enum {
    MODULE_CODE_VSTOFFSET = 13,
    MODULE_CODE_SOURCE_FILENAME = 16,
    MODULE_CODE_HASH = 17,
+   /* newer llvm-as writes these two; the translation depends on neither */
+   MODULE_CODE_ASM_PROPERTY = 19, /* [strchr x N]: inline asm module properties */
+   MODULE_CODE_GUIDLIST = 20,     /* [n x i64]: each value's GUID, for LTO summaries */
 };
 
 /* type records */
@@ -112,6 +115,7 @@ enum {
    FUNC_CODE_DECLAREBLOCKS = 1,
    FUNC_CODE_INST_BINOP = 2,
    FUNC_CODE_INST_CAST = 3,
+   FUNC_CODE_INST_GEP_OLD = 4,
    FUNC_CODE_INST_SELECT = 5,
    FUNC_CODE_INST_EXTRACTELT = 6,
    FUNC_CODE_INST_INSERTELT = 7,
@@ -128,6 +132,7 @@ enum {
    FUNC_CODE_INST_INSERTVAL = 27,
    FUNC_CODE_INST_CMP2 = 28,
    FUNC_CODE_INST_VSELECT = 29,
+   FUNC_CODE_INST_INBOUNDS_GEP_OLD = 30,
    FUNC_CODE_DEBUG_LOC_AGAIN = 33,
    FUNC_CODE_INST_CALL = 34,
    FUNC_CODE_DEBUG_LOC = 35,
@@ -632,7 +637,9 @@ read_constants_block(struct reader *r)
       case CST_CODE_FLOAT:
          if (e.num_ops < 1)
             return fail(r, "FLOAT constant without a value");
-         if (!air_type_is_float(cur))
+         /* newer LLVM writes a float vector splat as one FLOAT record of the
+          * vector type, where it wrote an aggregate of scalar FLOAT records */
+         if (!air_type_is_float(cur) && !(cur->kind == AIR_TYPE_VECTOR && air_type_is_float(cur->elem)))
             return fail(r, "FLOAT constant of a non-float type");
          if (!(c = new_constant(r, cur, AIR_CONST_FLOAT)))
             return false;
@@ -911,6 +918,51 @@ md_other_code(unsigned code)
           code == 40 || code == 41 || code == 44 || code == 45 || code == 47;
 }
 
+/* METADATA_OLD_NODE writes each operand as a type/value pair: a metadata
+ * type is a reference to another node, any other type is an inline value
+ * that does not consume another metadata id (LLVM < 5, AIR version 1).
+ */
+static bool
+read_old_md_node(struct reader *r, const struct air_bs_entry *e)
+{
+   if (e->num_ops % 2)
+      return fail(r, "METADATA_OLD_NODE without type/value pairs");
+   struct air_md *md = new_md(r, AIR_MD_NODE);
+   if (!md)
+      return false;
+   md->code = METADATA_OLD_NODE;
+   md->num_ops = e->num_ops / 2;
+   md->ops = rzalloc_array(r->m, struct air_md *, MAX2(md->num_ops, 1));
+   md->pending = rzalloc_array(r->m, unsigned, MAX2(md->num_ops, 1));
+   if (!md->ops || !md->pending) {
+      md->pending = NULL;
+      return fail(r, "no memory for a metadata node of %u operands", md->num_ops);
+   }
+   for (unsigned i = 0; i < md->num_ops; i++) {
+      const struct air_type *t = type_by_id(r, e->ops[i * 2]);
+      if (!t)
+         return false;
+      uint64_t id = e->ops[i * 2 + 1];
+      if (t->kind == AIR_TYPE_VOID)
+         continue;
+      if (id >= UINT32_MAX)
+         return fail(r, "METADATA_OLD_NODE operand id is out of range");
+      if (t->kind == AIR_TYPE_METADATA) {
+         md->pending[i] = (unsigned)id + 1;
+      } else {
+         /* Inline values do not consume another metadata id. */
+         struct air_md *value = rzalloc(r->m, struct air_md);
+         if (!value)
+            return fail(r, "no memory for an inline metadata value");
+         value->kind = AIR_MD_VALUE;
+         value->value_type = t;
+         value->value_id = (unsigned)id;
+         md->ops[i] = value;
+      }
+   }
+   return true;
+}
+
 static bool
 read_metadata_block(struct reader *r)
 {
@@ -1012,6 +1064,9 @@ read_metadata_block(struct reader *r)
       case METADATA_GLOBAL_DECL_ATTACHMENT:
          break; /* for lazy loading and global attachments; nothing AIR needs */
       case METADATA_OLD_NODE:
+         if (!read_old_md_node(r, &e))
+            return false;
+         break;
       case METADATA_OLD_FN_NODE:
       case METADATA_ARG_LIST:
          return fail(r, "unsupported metadata record %u", e.id);
@@ -1055,6 +1110,14 @@ resolve_md_values(struct reader *r, unsigned first)
       if (md->kind == AIR_MD_VALUE && !md->value)
          if (!(md->value = value_by_id(r, md->value_id)))
             return false;
+      if (md->kind == AIR_MD_NODE && md->code == METADATA_OLD_NODE) {
+         for (unsigned k = 0; k < md->num_ops; k++) {
+            struct air_md *op = md->ops[k];
+            if (op && op->kind == AIR_MD_VALUE && !op->value &&
+                !(op->value = value_by_id(r, op->value_id)))
+               return false;
+         }
+      }
    }
    return true;
 }
@@ -1185,7 +1248,7 @@ read_function_record(struct reader *r, const struct air_bs_entry *e1)
    f->paramattr = e->ops[6];
    if (!log2_align(r, e->ops[7], &f->align))
       return false;
-   if (e->ops[8]) {
+   if (e->num_ops > 8 && e->ops[8]) {
       if (e->ops[8] - 1 >= m->num_section_names)
          return fail(r, "FUNCTION names section %" PRIu64, e->ops[8] - 1);
       f->section = m->section_names[e->ops[8] - 1];
@@ -1441,17 +1504,24 @@ read_instruction(struct reader *r, const struct air_bs_entry *e, struct air_bloc
          in->flags = take(&rc);
       break;
    }
+   case FUNC_CODE_INST_GEP_OLD:
+   case FUNC_CODE_INST_INBOUNDS_GEP_OLD:
    case FUNC_CODE_INST_GEP: {
-      bool inbounds = take(&rc) & 1;
-      const struct air_type *src = type_by_id(r, take(&rc));
+      bool explicit_type = e->id == FUNC_CODE_INST_GEP;
+      bool inbounds = explicit_type ? (take(&rc) & 1) : (e->id == FUNC_CODE_INST_INBOUNDS_GEP_OLD);
+      const struct air_type *src = explicit_type ? type_by_id(r, take(&rc)) : NULL;
       unsigned ids[64], n = 0;
       while (more(&rc) && n < ARRAY_SIZE(ids))
          ids[n++] = take_value_type(r, &rc);
-      if (!src || n == 0 || more(&rc))
+      if (n == 0 || more(&rc))
          return fail(r, "GEP of %u operands", n);
       const struct air_type *pt = type_of_id(r, ids[0]);
       if (!pt)
          return false;
+      if (!explicit_type && pt->kind == AIR_TYPE_POINTER)
+         src = pt->elem;
+      if (!src)
+         return fail(r, "GEP without source type");
       in = new_inst(r, AIR_OP_GEP, NULL, n);
       if (!in)
          return false;
@@ -2181,6 +2251,8 @@ read_module_block(struct reader *r)
       case MODULE_CODE_VSTOFFSET:
       case MODULE_CODE_HASH:
       case MODULE_CODE_GCNAME:
+      case MODULE_CODE_ASM_PROPERTY:
+      case MODULE_CODE_GUIDLIST:
          break;
       default:
          return fail(r, "unsupported module record %u", e.id);

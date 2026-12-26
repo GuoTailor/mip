@@ -1,0 +1,29 @@
+wait-log 180 bt-uart: identification complete
+wait 30
+cmd button home
+wait 1
+cmd swipe 0.85 0.005 0.85 0.5 300
+wait 4
+shot cc0
+cmd hold 0.30 0.235 800
+wait 3
+shot cc1
+cmd tap 0.71 0.31
+wait 2
+shot cc2
+cmd tap 0.55 0.343
+wait 4
+shot cc3
+wait 20
+shot cc4
+cmd sysctl kern.hakios.bt_trace 160
+cmd tap 0.70 0.565
+wait 4
+shot cc5
+wait 10
+shot cc6
+cmd grep /private/var/tmp/oslog-awdl28.txt Bluetooth|ControlCenter 64000000 60
+cmd mv /private/var/tmp/oslog-boot.txt /private/var/tmp/oslog-awdl29.txt
+log airdrop
+battery 5
+stop

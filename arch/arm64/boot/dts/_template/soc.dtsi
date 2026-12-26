@@ -161,6 +161,7 @@
 		gmu = <0x03d6a000>;             // qcom,gmu, reg "kgsl_gmu_reg"
 		gpucc = <0x03d90000>;           // the GPU's clock controller (qcom,CODENAME-gpucc)
 		cx-misc = <0x03d9e000>;         // qcom,kgsl-3d0, reg "cx-misc"
+		zap-memory = <0x8b71a000>;     // the reserved memory for the zap shader (reserved-memory pil_gpu_region); left out: 0x8b71a000
 		rscc = <0x03de0000>;            // qcom,kgsl-3d0, reg "rscc"
 		smmu = <0x03da0000>;            // the GPU's SMMU (kgsl-smmu)
 		pdc = <0x0b290000>;             // qcom,gmu, reg "kgsl_gmu_pdc_cfg"

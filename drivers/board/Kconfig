@@ -192,6 +192,15 @@ config TOUCH_FTS
 	help
 	  A FocalTech FT3658U on a serial engine as SPI (board/fts.c, the board's "touch-ft3658u").
 
+config TOUCH_ST
+	bool "STMicroelectronics FTM5 touch screen on SPI"
+	default y
+	select QCOM_GENI
+	select QCOM_TLMM
+	select QCOM_RPMH
+	help
+	  An STMicroelectronics FTM5 (st_fts_k2) on a serial engine as SPI (board/stfts.c, the board's "touch-st").
+
 config TOUCH_FT5X06
 	bool "FocalTech FT5x06-family touch screens on I2C"
 	default y

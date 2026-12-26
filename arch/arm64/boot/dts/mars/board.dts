@@ -1,0 +1,175 @@
+/dts-v1/;
+
+// Xiaomi 11 Pro. Started by tools/boards.py new from phone.dts.
+// Every value here is to be checked against the device before it is relied on (Documentation/porting.md).
+/ {
+	name = "mars";                          // what the loader puts in /chosen/darwin-board
+	description = "Xiaomi 11 Pro";
+	soc = "sm8350";
+
+	// The A660 GPU behind its GMU; the other features follow as their drivers are proven on this board.
+	features = "gpu-a660", "cpufreq-epss", "ddr-rpmh", "display-scan", "touch-st", "buttons-pmic", "battery-uefi",
+	           "wifi-wcn6855", "bluetooth-wcn-uart", "adsp";
+
+	// The panel: qcom,mdss_dsi_k2_38_08_0a_mp_dsc_cmd ("xiaomi 38 08 0a cmd mode dsc dsi panel")
+	backlight {
+		type = "dcs";
+		panel-mode = "command";
+		min = <4>;
+		max = <2047>;
+		restore = <276>;
+		bytes = <2>;
+		byte-order = "msb-first";
+	};
+
+	// The Wi-Fi radio: Qualcomm WCN6855 / QCA6490 on PCIe 0 (vendor 17cb, device 1103), the same
+	// endpoint Android drives (cnss-qca6490): the host brings PCIe 0 up, the radio's driver is
+	// Linux's ath11k (MHI/QRTR/QMI) on kernel/lx. 80 MiB of early pool for its DMA; the firmware
+	// files are from the phone's /vendor/firmware_mnt/image, placed in fw/ of the small image.
+	wifi {
+		radio-model = <1>;
+		early-pool-mb = <80>;
+		board-data = "bd_k1.elf";
+		regdb = "regdb_xiaomi.bin";
+	};
+
+	// Bluetooth: QCA6490/WCN6855 on qup_uart@890000 (qupv3_se18_4uart, wrapper 2 engine 4), as the phone's
+	// cnss-qca6490 and bt_qca6490 nodes have it. BT_EN is TLMM GPIO 65 (bt_en_sleep), SW_CTRL GPIO 153; the UART's
+	// CTS/RTS/TX/RX are GPIO 68..71 as qup18 (function 1); GCC wrap2 m_ahb/s_ahb/s4 branches at 0x1e004/0x1e008/
+	// 0x1e4cc, RCG 0x1e4d0, votes 0x52010 bits 3/0/2/1/8; supplies pm8350_s11 (aon+dig 1012 mV), pm8350c_s1 (rfa1
+	// 1900 mV), pm8350_s12 (rfa2 1350 mV), pmr735a_l7 (asd 2800 mV); RF clock rfclka1.
+	bluetooth {
+		serial-engine = <0x00890000>;
+		wrapper = <0x008c0000>;
+		clocks = <0x1e004 0x1e008 0x1e4cc>;
+		clock-source = <0x1e4d0>;
+		vote-register = <0x52010>;
+		votes = <3 0 2 1 8>;
+		uart-pins = <68 69 70 71>;
+		uart-function = <1>;
+		enable-gpio = <65>;
+		sw-ctrl = <153>;
+		supplies = "smpb11", "smpc1", "smpb12", "ldoe7";
+		supply-mv = <1012 1900 1350 2800>;
+		rf-clock = "rfclka1";
+		firmware = "fw";
+		rampatch = "hpbtfw10.tlv";
+		nvm = "hpnv10.b25";
+	};
+
+	// Holding the processors back when hot (Documentation/thermal.md): one floor for each group of
+	// cores in the SoC file's cpufreq { } domain-cores (4 small, 3 big, 1 biggest).
+	thermal {
+		floor-mhz = <1000 1100 1100>;
+	};
+
+	// The keys on the PMICs, for the feature "buttons-pmic": SPMI slave << 8 | the high byte of the
+	// peripheral's registers.
+	buttons {
+		pon = <0x013>;
+		pon-name = "the PMK8350's power-on block";
+		volume-up = <0x18d>;
+		volume-up-name = "GPIO6 of the PM8350";
+	};
+
+	// The touch screen, for the feature "touch-st": STMicroelectronics FTM5 (Xiaomi's fts_touch_spi_k2,
+	// compatible "st,spi" on spi@a8c000, qupv3_se11 / QUPv3 wrapper 1 engine 3). Its 1.8 V I/O supply is
+	// PM8350C L2 (RPMh "ldoc2"); its analog supply is source-switched by GPIO 132 (touch_avddsource_vreg);
+	// IRQ and reset are GPIO 23 and 22; coordinates are the panel's largest. The clock offsets are from
+	// gcc-lahaina.c (gcc_qupv3_wrap_1_m_ahb_clk 0x18004, ..._s_ahb_clk 0x18008, gcc_qupv3_wrap1_s3_clk
+	// 0x1839c; their votes in 0x52008 at bits 20, 21 and 25, with core_2x/core at 18 and 19).
+	touch {
+		serial-engine = <0x00a8c000>;
+		clocks = <0x18004 0x18008 0x1839c>;
+		vote-register = <0x52008>;
+		votes = <18 19 20 21 25>;
+		bus-pins = <49 48 50 51>;      // data in (MISO), data out (MOSI), clock, chip select: gpio48..51 as qup11
+		interrupt = <23>;
+		reset = <22>;
+		io-supply = "ldoc2";
+		analog-enable = <132>;
+		coordinates = <1440 3200>;
+	};
+
+	// The PMIC's real-time clock, read once at boot (rtc=0 leaves it alone): SPMI slave << 8 | the high byte
+	// of its RTC_RW block's registers.
+	rtc {
+		peripheral = <0x061>;
+		name = "the PMK8350's RTC";
+	};
+
+	// The flashlight's part on the PMIC, for the feature "torch-pm8350c": the flash LED module and that
+	// PMIC's temperature alarm, each as SPMI slave << 8 | the high byte of its registers.
+	torch {
+		flash = <0x2ee>;
+		alarm = <0x20a>;
+	};
+
+	// The audio DSP, for the feature "adsp": its reserved memory is from the tree (Android's
+	// pil_adsp_region@86100000, 0x03900000 bytes: the DSP's lpass node's memory-region); its image
+	// (adsp.mdt, adsp.b00..b26, from the phone's /vendor/firmware_mnt/image) is in the small image's fw/.
+	// The image is relocatable (Linux's QCOM_MDT_RELOCATABLE): its segments are put from the region's start.
+	// It runs the battery manager behind PMIC_RTR_ADSP_APPS, the battery's temperature and charge.
+	adsp {
+		firmware = "fw-audio-mars";
+		memory = <0x86100000>;
+		memory-size = <0x03900000>;
+	};
+
+	// The microphones' codec, for the feature "mic-wcd938x": its reset pin is from the tree.
+	mic {
+		codec-reset = <88>;
+	};
+
+	// The GPU, for the feature "gpu-a660" (Xiaomi 11 Pro, SM8350, Adreno 660v2: qcom,kgsl-3d0@3d00000,
+	// animi/downstream adreno-gpulist.h adreno_gpu_core_a660). Firmware: firmware/mars/fw.
+	gpu {
+		model = "Adreno 660";
+		chip-id = <0x06060001>;         // qcom,chipid
+		firmware = "fw";
+		gmem-kb = <1536>;               // adreno-gpulist.h: SZ_1M + SZ_512K
+		primitive-fifo = <0x00300000>;  // prim_fifo_threshold (disable_tseskip adds bit 9 in the driver)
+		hang-cycles = <0xcfffff>;
+		uche-cmdq-config = <0x66906>;
+		speed-fuse = <0x17b>;           // qfprom gpu_speed_bin@17b: bits <5 3>
+		speed-fuse-bits = <3>;
+		gaming-fuse = <0>;              // no gaming bin node in the SM8350 device tree
+		highest-bank-bit = <16>;        // qcom,highest-bank-bit
+		gcc-debug-gpucc = <0x153>;      // debugcc-lahaina.c
+		speeds-khz = <315000 379000 443000 491000 540000 608000 676000 738000 778000 840000>;
+		speed-levels = <64 80 128 144 192 224 256 320 384 416>;
+		default-speed = <1>;            // 315 MHz until the 3D core is proven; adreno_speed=N picks another
+	};
+
+	// What Darwin's interface is told of the screen: the firmware's Display Reserved region (Mu-Silicium
+	// mars MemoryMapLib: 0xEA600000 + 0x02400000), and the hole-punch camera's place at the top left.
+	screen {
+		statusbar-leading-shift = <24>;
+		flip-region = <0x02400000>;
+	};
+
+	// Darwin's own partition on the phone's storage: the one partition the kernel may write with ufs_write=1,
+	// and only from write-first on (past the 8.15 GiB system image written from the host). The GPT as
+	// sgdisk --info=35 /dev/block/sda gives it on mars (4096-byte sectors).
+	storage {
+		type-guid = "1B81E7E6-F50D-419B-A739-2AEEF8DA3335";
+		unique-guid = "069C4332-A917-466B-80A1-1D0A87E20294";
+		first-lba = <55552768>;
+		last-lba = <61844223>;
+		write-first = <2042368>;
+	};
+
+	// The loader under mars' Mu-Silicium UEFI: framebuffer 1440x3200 at 0xEA600000 (mars26 PROGRESS).
+	loader {
+		fb-base = <0xEA600000>;
+		uefi-charger;
+	};
+
+	// mars' Mu-Silicium build: FD_BASE 0x9FD00000 (BootShim header), 2 MiB FD; ABL wants Android boot
+	// header v3 (mars26 mkxnuimg.py BOOT_HEADER_VERSION=3).
+	uefi {
+		fd-base = <0x9FD00000>;
+		fd-size = <0x200000>;
+		header-version = <3>;
+	};
+};

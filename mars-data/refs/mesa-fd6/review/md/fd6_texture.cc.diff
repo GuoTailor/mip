@@ -1,0 +1,394 @@
+--- /tmp/mesa-orig/mesa-26.2.5/src/gallium/drivers/freedreno/a6xx/fd6_texture.cc	2026-10-14 23:12:24
++++ mesa-26.2.5/src/gallium/drivers/freedreno/a6xx/fd6_texture.cc	2026-12-19 18:34:56
+@@ -24,15 +24,63 @@
+ #include "util/xxhash.h"
+ 
+ static void fd6_texture_state_destroy(struct fd6_texture_state *state);
++
++static void
++link_tex_ref(struct fd6_state_ref *ref, struct fd6_state_ref **head,
++             struct fd6_texture_state *state)
++{
++   ref->state = state;
++   ref->head = head;
++   ref->prev = NULL;
++   ref->next = *head;
++   if (*head)
++      (*head)->prev = ref;
++   *head = ref;
++}
++
++static void
++unlink_tex_ref(struct fd6_state_ref *ref)
++{
++   if (!ref->head)
++      return;
++   if (ref->prev)
++      ref->prev->next = ref->next;
++   else
++      *ref->head = ref->next;
++   if (ref->next)
++      ref->next->prev = ref->prev;
++   ref->head = NULL;
++   ref->prev = ref->next = NULL;
++}
++
++static void
++unlink_tex_state(struct fd6_texture_state *tex)
++{
++   for (unsigned i = 0; i < ARRAY_SIZE(tex->key.view_seqno); i++)
++      if (tex->key.view_seqno[i])
++         unlink_tex_ref(&tex->view_ref[i]);
++   for (unsigned i = 0; i < ARRAY_SIZE(tex->key.samp_seqno); i++)
++      if (tex->key.samp_seqno[i])
++         unlink_tex_ref(&tex->samp_ref[i]);
++}
+ 
+ static void
+ remove_tex_entry(struct fd6_context *fd6_ctx, struct hash_entry *entry)
+ {
+    struct fd6_texture_state *tex = (struct fd6_texture_state *)entry->data;
++   unlink_tex_state(tex);
+    _mesa_hash_table_remove(fd6_ctx->tex_cache, entry);
+    fd6_texture_state_destroy(tex);
+ }
+ 
++static void
++remove_tex_state(struct fd6_context *fd6_ctx, struct fd6_texture_state *state)
++{
++   struct hash_entry *entry = _mesa_hash_table_search(fd6_ctx->tex_cache, &state->key);
++   if (entry)
++      remove_tex_entry(fd6_ctx, entry);
++}
++
+ static enum a6xx_tex_clamp
+ tex_clamp(unsigned wrap, bool *needs_border)
+ {
+@@ -262,7 +310,9 @@
+       return NULL;
+ 
+    so->base = *cso;
++   fd_screen_lock(ctx->screen);
+    so->seqno = util_idalloc_alloc(&fd6_context(ctx)->tex_ids);
++   fd_screen_unlock(ctx->screen);
+ 
+    if (cso->min_mip_filter == PIPE_TEX_MIPFILTER_LINEAR)
+       miplinear = true;
+@@ -395,21 +445,13 @@
+ 
+    fd_screen_lock(ctx->screen);
+ 
+-   hash_table_foreach (fd6_ctx->tex_cache, entry) {
+-      struct fd6_texture_state *state = (struct fd6_texture_state *)entry->data;
++   while (samp->states)
++      remove_tex_state(fd6_ctx, samp->states->state);
+ 
+-      for (unsigned i = 0; i < ARRAY_SIZE(state->key.samp_seqno); i++) {
+-         if (samp->seqno == state->key.samp_seqno[i]) {
+-            remove_tex_entry(fd6_ctx, entry);
+-            break;
+-         }
+-      }
+-   }
++   util_idalloc_free(&fd6_ctx->tex_ids, samp->seqno);
+ 
+    fd_screen_unlock(ctx->screen);
+ 
+-   util_idalloc_free(&fd6_ctx->tex_ids, samp->seqno);
+-
+    free(hwcso);
+ }
+ 
+@@ -417,14 +459,17 @@
+ fd6_sampler_view_create(struct pipe_context *pctx, struct pipe_resource *prsc,
+                         const struct pipe_sampler_view *cso)
+ {
+-   struct fd6_context *fd6_ctx = fd6_context(fd_context(pctx));
++   struct fd_context *ctx = fd_context(pctx);
++   struct fd6_context *fd6_ctx = fd6_context(ctx);
+    struct fd6_pipe_sampler_view *so = CALLOC_STRUCT(fd6_pipe_sampler_view);
+ 
+    if (!so)
+       return NULL;
+ 
+    so->base = *cso;
++   fd_screen_lock(ctx->screen);
+    so->seqno = util_idalloc_alloc(&fd6_ctx->tex_ids);
++   fd_screen_unlock(ctx->screen);
+    pipe_reference(NULL, &prsc->reference);
+    so->base.texture = prsc;
+    so->base.reference.count = 1;
+@@ -445,17 +490,9 @@
+ 
+    fd_screen_lock(ctx->screen);
+ 
+-   hash_table_foreach (fd6_ctx->tex_cache, entry) {
+-      struct fd6_texture_state *state = (struct fd6_texture_state *)entry->data;
++   while (view->states)
++      remove_tex_state(fd6_ctx, view->states->state);
+ 
+-      for (unsigned i = 0; i < ARRAY_SIZE(state->key.view_seqno); i++) {
+-         if (view->seqno == state->key.view_seqno[i]) {
+-            remove_tex_entry(fd6_ctx, entry);
+-            break;
+-         }
+-      }
+-   }
+-
+    fd_screen_unlock(ctx->screen);
+ }
+ 
+@@ -606,7 +643,9 @@
+ 
+    pipe_resource_reference(&view->base.texture, NULL);
+ 
++   fd_screen_lock(ctx->screen);
+    util_idalloc_free(&fd6_context(ctx)->tex_ids, view->seqno);
++   fd_screen_unlock(ctx->screen);
+ 
+    free(view);
+ }
+@@ -648,6 +687,8 @@
+ {
+    struct fd_bo *tex_desc = NULL, *samp_desc = NULL;
+    fd_cs cs(ctx->pipe, 32 * 4);
++   if (!((struct fd_ringbuffer *)cs))
++      return NULL;
+ 
+    unsigned num_samplers = tex->num_samplers;
+    if (num_samplers == 0 && tex->num_textures > 0)
+@@ -657,7 +698,11 @@
+       samp_desc = fd_bo_new(ctx->dev, num_samplers * 4 * 4,
+                             FD_BO_GPUREADONLY | FD_BO_HINT_COMMAND,
+                             "samp desc");
++      if (!samp_desc)
++         goto fail_cs;
+       uint32_t *buf = (uint32_t *)fd_bo_map(samp_desc);
++      if (!buf)
++         goto fail_samp;
+       fd_bo_mark_for_dump(samp_desc);
+ 
+       for (unsigned i = 0; i < num_samplers; i++) {
+@@ -677,7 +722,13 @@
+       tex_desc = fd_bo_new(ctx->dev, tex->num_textures * 16 * 4,
+                            FD_BO_GPUREADONLY | FD_BO_HINT_COMMAND,
+                            "tex desc");
++      if (!tex_desc)
++         goto fail_samp;
+       uint32_t *buf = (uint32_t *)fd_bo_map(tex_desc);
++      if (!buf) {
++         fd_bo_del(tex_desc);
++         goto fail_samp;
++      }
+       fd_bo_mark_for_dump(tex_desc);
+ 
+       for (unsigned i = 0; i < tex->num_textures; i++) {
+@@ -700,40 +751,46 @@
+       cs.attach_bo(tex_desc);
+    }
+ 
+-   with_crb (cs, 5) {
+-      switch (type) {
+-      case MESA_SHADER_VERTEX:
+-         crb.add(A6XX_SP_VS_SAMPLER_BASE(samp_desc));
+-         crb.add(A6XX_SP_VS_TEXMEMOBJ_BASE(tex_desc));
+-         crb.add(A6XX_SP_VS_TSIZE(tex->num_textures));
+-         break;
+-      case MESA_SHADER_TESS_CTRL:
+-         crb.add(A6XX_SP_HS_SAMPLER_BASE(samp_desc));
+-         crb.add(A6XX_SP_HS_TEXMEMOBJ_BASE(tex_desc));
+-         crb.add(A6XX_SP_HS_TSIZE(tex->num_textures));
+-         break;
+-      case MESA_SHADER_TESS_EVAL:
+-         crb.add(A6XX_SP_DS_SAMPLER_BASE(samp_desc));
+-         crb.add(A6XX_SP_DS_TEXMEMOBJ_BASE(tex_desc));
+-         crb.add(A6XX_SP_DS_TSIZE(tex->num_textures));
+-         break;
+-      case MESA_SHADER_GEOMETRY:
+-         crb.add(A6XX_SP_GS_SAMPLER_BASE(samp_desc));
+-         crb.add(A6XX_SP_GS_TEXMEMOBJ_BASE(tex_desc));
+-         crb.add(A6XX_SP_GS_TSIZE(tex->num_textures));
+-         break;
+-      case MESA_SHADER_FRAGMENT:
+-         crb.add(A6XX_SP_PS_SAMPLER_BASE(samp_desc));
+-         crb.add(A6XX_SP_PS_TEXMEMOBJ_BASE(tex_desc));
+-         crb.add(A6XX_SP_PS_TSIZE(tex->num_textures));
+-         break;
+-      case MESA_SHADER_COMPUTE:
+-         crb.add(A6XX_SP_CS_SAMPLER_BASE(samp_desc));
+-         crb.add(A6XX_SP_CS_TEXMEMOBJ_BASE(tex_desc));
+-         crb.add(A6XX_SP_CS_TSIZE(tex->num_textures));
+-         break;
+-      default:
+-         UNREACHABLE("bad state block");
++   {
++      struct fd_bo *zero_desc = fd6_context(ctx)->zero_desc_mem;
++      struct fd_bo *samp_base = samp_desc ? samp_desc : zero_desc;
++      struct fd_bo *tex_base = tex_desc ? tex_desc : zero_desc;
++
++      with_crb (cs, 5) {
++         switch (type) {
++         case MESA_SHADER_VERTEX:
++            crb.add(A6XX_SP_VS_SAMPLER_BASE(samp_base));
++            crb.add(A6XX_SP_VS_TEXMEMOBJ_BASE(tex_base));
++            crb.add(A6XX_SP_VS_TSIZE(tex->num_textures));
++            break;
++         case MESA_SHADER_TESS_CTRL:
++            crb.add(A6XX_SP_HS_SAMPLER_BASE(samp_base));
++            crb.add(A6XX_SP_HS_TEXMEMOBJ_BASE(tex_base));
++            crb.add(A6XX_SP_HS_TSIZE(tex->num_textures));
++            break;
++         case MESA_SHADER_TESS_EVAL:
++            crb.add(A6XX_SP_DS_SAMPLER_BASE(samp_base));
++            crb.add(A6XX_SP_DS_TEXMEMOBJ_BASE(tex_base));
++            crb.add(A6XX_SP_DS_TSIZE(tex->num_textures));
++            break;
++         case MESA_SHADER_GEOMETRY:
++            crb.add(A6XX_SP_GS_SAMPLER_BASE(samp_base));
++            crb.add(A6XX_SP_GS_TEXMEMOBJ_BASE(tex_base));
++            crb.add(A6XX_SP_GS_TSIZE(tex->num_textures));
++            break;
++         case MESA_SHADER_FRAGMENT:
++            crb.add(A6XX_SP_PS_SAMPLER_BASE(samp_base));
++            crb.add(A6XX_SP_PS_TEXMEMOBJ_BASE(tex_base));
++            crb.add(A6XX_SP_PS_TSIZE(tex->num_textures));
++            break;
++         case MESA_SHADER_COMPUTE:
++            crb.add(A6XX_SP_CS_SAMPLER_BASE(samp_base));
++            crb.add(A6XX_SP_CS_TEXMEMOBJ_BASE(tex_base));
++            crb.add(A6XX_SP_CS_TSIZE(tex->num_textures));
++            break;
++         default:
++            UNREACHABLE("bad state block");
++         }
+       }
+    }
+ 
+@@ -764,6 +821,13 @@
+    }
+ 
+    return cs;
++
++fail_samp:
++   if (samp_desc)
++      fd_bo_del(samp_desc);
++fail_cs:
++   fd_ringbuffer_del_site((struct fd_ringbuffer *)cs, FD_RING_SITE_OBJ_CSO_DEL);
++   return NULL;
+ }
+ 
+ /**
+@@ -822,12 +886,14 @@
+ 
+    memset(&key, 0, sizeof(key));
+ 
+-   for (unsigned i = 0; i < tex->num_textures; i++) {
++   for (unsigned i = 0; i < MIN2(tex->num_textures, ARRAY_SIZE(key.view_seqno)); i++) {
+       if (!tex->textures[i])
+          continue;
+ 
+       struct fd6_pipe_sampler_view *view =
+          fd6_pipe_sampler_view(tex->textures[i]);
++      if (unlikely(view->rsc_seqno != fd_resource(view->base.texture)->seqno))
++         fd6_sampler_view_update<CHIP>(ctx, view);
+ 
+       key.view_seqno[i] = view->seqno;
+    }
+@@ -843,6 +909,7 @@
+    }
+ 
+    key.type = type;
++   key.num_textures = MIN2(tex->num_textures, 255u);
+ 
+    uint32_t hash = tex_key_hash(&key);
+    fd_screen_lock(ctx->screen);
+@@ -852,18 +919,25 @@
+ 
+    if (entry) {
+       state = (struct fd6_texture_state *)entry->data;
+-      for (unsigned i = 0; i < tex->num_textures; i++) {
++      bool stale = false;
++      for (unsigned i = 0; i < MIN2(tex->num_textures, ARRAY_SIZE(state->view_rsc_seqno)); i++) {
+          uint16_t seqno = tex->textures[i] ?
+                fd_resource(tex->textures[i]->texture)->seqno : 0;
+ 
+-         assert(state->view_rsc_seqno[i] == seqno);
++         if (unlikely(state->view_rsc_seqno[i] != seqno)) {
++            stale = true;
++            break;
++         }
+       }
+-      goto out_unlock;
++      if (!stale)
++         goto out_unlock;
++      remove_tex_entry(fd6_ctx, entry);
++      state = NULL;
+    }
+ 
+    state = CALLOC_STRUCT(fd6_texture_state);
+ 
+-   for (unsigned i = 0; i < tex->num_textures; i++) {
++   for (unsigned i = 0; i < MIN2(tex->num_textures, ARRAY_SIZE(state->view_rsc_seqno)); i++) {
+       if (!tex->textures[i])
+          continue;
+ 
+@@ -876,12 +950,29 @@
+ 
+    state->key = key;
+    state->stateobj = build_texture_state(ctx, type, tex);
++   if (!state->stateobj) {
++      free(state);
++      state = NULL;
++      goto out_unlock;
++   }
+ 
+    /* NOTE: uses copy of key in state obj, because pointer passed by caller
+     * is probably on the stack
+     */
+    _mesa_hash_table_insert_pre_hashed(fd6_ctx->tex_cache, hash, &state->key,
+                                       state);
++   for (unsigned i = 0; i < ARRAY_SIZE(state->key.view_seqno); i++) {
++      if (!state->key.view_seqno[i])
++         continue;
++      struct fd6_pipe_sampler_view *view = fd6_pipe_sampler_view(tex->textures[i]);
++      link_tex_ref(&state->view_ref[i], &view->states, state);
++   }
++   for (unsigned i = 0; i < ARRAY_SIZE(state->key.samp_seqno); i++) {
++      if (!state->key.samp_seqno[i])
++         continue;
++      struct fd6_sampler_stateobj *sampler = fd6_sampler_stateobj(tex->samplers[i]);
++      link_tex_ref(&state->samp_ref[i], &sampler->states, state);
++   }
+ 
+ out_unlock:
+    fd_screen_unlock(ctx->screen);
+@@ -892,7 +983,7 @@
+ static void
+ fd6_texture_state_destroy(struct fd6_texture_state *state)
+ {
+-   fd_ringbuffer_del(state->stateobj);
++   fd_ringbuffer_del_site(state->stateobj, FD_RING_SITE_OBJ_CSO_DEL);
+    free(state);
+ }
+ 
+@@ -912,7 +1003,8 @@
+       STATIC_ASSERT(ARRAY_SIZE(state->view_rsc_seqno) == ARRAY_SIZE(state->key.view_seqno));
+ 
+       for (unsigned i = 0; i < ARRAY_SIZE(state->view_rsc_seqno); i++) {
+-         if (rsc->seqno == state->view_rsc_seqno[i]) {
++         if (rsc->prev_seqno == state->view_rsc_seqno[i] ||
++             rsc->seqno == state->view_rsc_seqno[i]) {
+             struct fd6_texture_state *tex =
+                   (struct fd6_texture_state *)entry->data;
+             tex->invalidate = true;
+@@ -949,6 +1041,10 @@
+ 
+    fd6_ctx->tex_cache = _mesa_hash_table_create(NULL, tex_key_hash, tex_key_equals);
+    util_idalloc_init(&fd6_ctx->tex_ids, 256);
++   /* Reserve id 0 so live view/sampler seqnos never collide with NULL slots in fd6_texture_key. */
++   unsigned zero_id = util_idalloc_alloc(&fd6_ctx->tex_ids);
++   assert(zero_id == 0);
++   (void)zero_id;
+ }
+ FD_GENX(fd6_texture_init);
+ 

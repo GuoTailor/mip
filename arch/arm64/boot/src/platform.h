@@ -4,6 +4,7 @@
 
 struct platform {
 	const char *name;
+	const char *description;         /* what the boot menu calls the phone (the board file's description) */
 	uint64_t io_base, io_size;       /* one window covering the SoC peripherals */
 	uint64_t gic_dist, gic_redist;   /* GICv3 */
 	uint64_t gic_redist_size;        /* the redistributors' region, 0 = 1 MB (8 GICv3 frames of 128 KB) */
@@ -18,6 +19,18 @@ struct platform {
 	uint32_t timeout_scale;          /* a kernel on several cores gets this much longer to wait for a lock, 0: as it is */
 	uint32_t small_cores;            /* a bit for each of the slower cores, by number: "small-core" in the device tree */
 	uint64_t fb_base;                /* the framebuffer the firmware reports (GOP): it tells this device apart */
+	/*
+	 * The PMIC arbiter and the keys of the board, for the boot menu's volume/power navigation
+	 * (the board file's buttons { } and the SoC file's spmi { }): read only, through the
+	 * observer channels. A board without them (the emulator) navigates by keyboard.
+	 */
+	struct {
+		uint64_t core, cnfg, observer, channels;
+		uint32_t ee;
+	} spmi;
+	struct {
+		uint16_t pon, volume_up;
+	} buttons;
 	/*
 	 * The one partition of the phone's storage a write may reach, named "darwin": the port's own. Its
 	 * GPT entry as it was when the port was set up (the board file's storage { }); last_lba 0: the

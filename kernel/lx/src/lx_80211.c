@@ -34,136 +34,18 @@
 #include <lx_os.h>
 #include "lx.h"
 #include "lx_wpa.h"
+#include "lx_80211.h"
 
 /* the noise floor ath11k measures every signal against (ATH11K_DEFAULT_NOISE_FLOOR): it reports a signal as an SNR above it */
 #define LX_NOISE_FLOOR  (-95)
 
 int linuxkpi_debug_80211;			/* (which of the headers' own remarks are printed: none) */
 
-#define HEARD_MOST	128
-#define ELEMENTS_MOST	HAKIOS_STA_ELEMENTS_MOST
+struct lx_radio *the_radio;
+const uint8_t no_network[ETH_ALEN];	/* the address of the network an interface has joined, while it has joined none */
 
-/* A network, as its beacons describe it. */
-struct lx_heard {
-	uint8_t sender[ETH_ALEN];		/* the access point's address (BSSID) */
-	uint8_t name[32], name_length;
-	uint16_t frequency;			/* MHz, of the channel it was heard on at its strongest */
-	uint8_t says_channel;			/* the channel it says it is on (0: it does not say) */
-	int8_t signal;				/* dBm, the strongest */
-	uint16_t capability, interval;
-	bool protected;				/* it announces WPA2 or later (an RSN element) */
-	unsigned times;
-	unsigned long long last;		/* when it was last heard: nanoseconds */
-	uint16_t elements_length;		/* all it says of itself, as last heard (nothing, if that was too much to keep) */
-	uint8_t elements[ELEMENTS_MOST];
-};
-
-/* The access point of the wanted network that was heard best, with all it says of itself. */
-struct lx_target {
-	bool found;
-	uint8_t address[ETH_ALEN];
-	uint16_t frequency, capability, interval;
-	int8_t signal;
-	unsigned elements_length;
-	uint8_t elements[ELEMENTS_MOST];
-};
-
-/* What a management frame from the access point has answered (join() waits for these). */
-enum { ANSWER_NONE, ANSWER_AUTHENTICATED, ANSWER_ASSOCIATED, ANSWER_REFUSED, ANSWER_GONE };
-
-/* A radio: what stands behind the driver's "hw" and "wiphy". There is one. */
-struct lx_radio {
-	void *memory;				/* all of this was allocated as one piece, which begins here */
-	struct wiphy *wiphy;
-	struct ieee80211_hw hw;
-	const struct ieee80211_ops *ops;
-	bool registered;
-	bool kept;				/* the channels' flags and powers as the driver set them have been put by */
-	int applying;				/* a regulatory domain is being applied to the channels right now */
-	struct workqueue_struct *work;		/* for what the driver has "the stack" run for it */
-	struct linuxkpi_ieee80211_regdomain *regd;
-	struct ieee80211_vif *vif;		/* the one interface, while it is up */
-	void *vif_memory;
-	bool started;
-
-	/* a scan */
-	volatile int scan;			/* 0: none, 1: running, 2: over, 3: given up by the driver */
-	unsigned frames, others;		/* received in all, and of them neither beacon nor probe response */
-	unsigned heard_count, heard_lost;
-	struct lx_heard heard[HEARD_MOST];
-	uint8_t want[32], want_length;		/* the name of the network that is wanted ... */
-	uint8_t want_bssid[6];			/* ... and, if not all zero, the access point of that name that is wanted */
-	bool target_fixed;			/* the join has chosen: heard() leaves `target` as it is */
-	unsigned width;				/* MHz of the channel joined: 20, or with wifi_wide=1 what the access point offers */
-	struct lx_target target;		/* ... and the best of it */
-
-	/* the network joined */
-	struct ieee80211_sta *sta;		/* its access point, as the driver knows it */
-	void *sta_memory;
-	struct ieee80211_chanctx_conf *channel;
-	struct cfg80211_bss bss;		/* what the driver may ask of the access point's beacon */
-	struct cfg80211_bss_ies bss_elements;
-	volatile int answer;
-	uint16_t answer_status, aid;
-	unsigned answer_length;
-	uint8_t answer_elements[ELEMENTS_MOST];	/* of the association response */
-	uint8_t rsn[24];			/* our RSN element, as the association request has it */
-	struct lx_wpa wpa;
-	volatile int handshake;			/* the last thing lx_wpa_message() said */
-	const char *handshake_why;
-	struct work_struct group_work;		/* a new group key, later on */
-	/*
-	 * ... and the key it is to give, copied under lx_os_lock() as it came: the receive path writes the handshake's state
-	 * while the work may be reading it, and two renewals close together would hand the driver a key half of each
-	 */
-	uint8_t group_next[32];
-	unsigned group_next_length, group_next_index;
-	/* block ack: the access point's requests to send us frames in aggregates, by traffic class (TID) */
-	struct work_struct ba_work;
-	volatile uint8_t ba_asked;		/* TIDs with a request (ADDBA or DELBA) not yet dealt with */
-	struct {
-		bool start;			/* ADDBA (else DELBA) */
-		bool active;			/* the driver takes aggregates of it */
-		bool amsdu;
-		uint8_t token;
-		uint16_t ssn, size, timeout;
-	} ba[8];
-	unsigned ba_sessions, ba_refused;
-	struct ieee80211_key_conf *pairwise_key, *group_key;
-	volatile bool joined;			/* keys set: frames pass */
-	volatile bool joining;
-	int reached;				/* how far the access point has come as the driver's station (IEEE80211_STA_...) */
-	int8_t signal;				/* dBm: of the network joined, its last beacon or (quality) the driver's average */
-	/* what the driver last said of the network joined (boundary_quality): its rate, how it is sent */
-	uint32_t tx_kbps;
-	uint8_t tx_mcs, tx_nss, tx_kind;
-	uint16_t tx_mhz;
-	unsigned quality_asked, quality_signals;
-	int last_error;
-	unsigned sent, sent_lost, received, received_group, eapol, rekeys;
-	/*
-	 * The receive and send paths' use of the station and the interface (a reply to the access point, its address, a frame
-	 * Darwin sends), against station_leave() and station_down() freeing them: users counts the frames being acted on,
-	 * closing keeps new ones off.
-	 */
-	int station_users;
-	bool station_closing;
-	unsigned group_lost, mic_wrong;		/* frames to everybody not made into Ethernet; Michael's check failed */
-	unsigned unciphered;			/* frames dropped for coming unciphered once the keys were set */
-	unsigned long long michael_failed_at;	/* nanoseconds: the last frame Michael's check failed on (0: none to count) */
-	unsigned long long left_until;		/* nanoseconds: no network is joined before this (TKIP's countermeasures) */
-	unsigned group_air;			/* frames addressed to everybody on the air (the group's key), as the driver gave them */
-	unsigned told_group, told_arp;		/* of frame_told()'s lines, so many said */
-	unsigned told_action;			/* action frames from the access point said */
-	unsigned long long sent_at, received_at;	/* nanoseconds: the last data frame sent, received */
-	unsigned long long joined_at;		/* nanoseconds */
-};
-
-static struct lx_radio *the_radio;
-static const uint8_t no_network[ETH_ALEN];	/* the address of the network an interface has joined, while it has joined none */
-
-static struct lx_radio *
-radio_of(struct ieee80211_hw *hw)
+struct lx_radio *
+lx_radio_of(struct ieee80211_hw *hw)
 {
 	return (__containerof(hw, struct lx_radio, hw));
 }
@@ -214,7 +96,7 @@ linuxkpi_80211_wiphy_register(struct wiphy *wiphy)
 int
 linuxkpi_ieee80211_ifattach(struct ieee80211_hw *hw)
 {
-	struct lx_radio *radio = radio_of(hw);
+	struct lx_radio *radio = lx_radio_of(hw);
 	char bands[96] = "";
 
 	for (unsigned band = 0; band < NUM_NL80211_BANDS; band++) {
@@ -235,7 +117,7 @@ linuxkpi_ieee80211_ifattach(struct ieee80211_hw *hw)
 void
 linuxkpi_ieee80211_unregister_hw(struct ieee80211_hw *hw)
 {
-	struct lx_radio *radio = radio_of(hw);
+	struct lx_radio *radio = lx_radio_of(hw);
 
 	lx_os_lock();
 	radio->registered = false;
@@ -251,7 +133,7 @@ linuxkpi_ieee80211_unregister_hw(struct ieee80211_hw *hw)
 void
 linuxkpi_ieee80211_iffree(struct ieee80211_hw *hw)
 {
-	struct lx_radio *radio = radio_of(hw);
+	struct lx_radio *radio = lx_radio_of(hw);
 
 	if (radio->work != NULL) {
 		destroy_workqueue(radio->work);
@@ -421,13 +303,13 @@ linuxkpi_ieee80211_get_channel(struct wiphy *wiphy, uint32_t frequency)
 void
 linuxkpi_ieee80211_queue_work(struct ieee80211_hw *hw, struct work_struct *work)
 {
-	queue_work(radio_of(hw)->work, work);
+	queue_work(lx_radio_of(hw)->work, work);
 }
 
 void
 linuxkpi_ieee80211_queue_delayed_work(struct ieee80211_hw *hw, struct delayed_work *work, int delay)
 {
-	queue_delayed_work(radio_of(hw)->work, work, delay);
+	queue_delayed_work(lx_radio_of(hw)->work, work, delay);
 }
 
 /* (flags: all interfaces, or those that are up; here the one there is is up for as long as it is there) */
@@ -435,7 +317,7 @@ void
 linuxkpi_ieee80211_iterate_interfaces(struct ieee80211_hw *hw, enum ieee80211_iface_iter flags,
     void (*function)(void *, uint8_t *, struct ieee80211_vif *), void *argument)
 {
-	struct ieee80211_vif *vif = radio_of(hw)->vif;
+	struct ieee80211_vif *vif = lx_radio_of(hw)->vif;
 
 	if (vif != NULL) {
 		function(argument, vif->addr, vif);
@@ -466,7 +348,7 @@ linuxkpi_ieee80211_find_sta(struct ieee80211_vif *vif, const u8 *address)
 struct ieee80211_sta *
 linuxkpi_ieee80211_find_sta_by_ifaddr(struct ieee80211_hw *hw, const uint8_t *address, const uint8_t *own)
 {
-	struct lx_radio *radio = radio_of(hw);
+	struct lx_radio *radio = lx_radio_of(hw);
 
 	return (radio->sta != NULL && memcmp(radio->sta->addr, address, ETH_ALEN) == 0 ? radio->sta : NULL);
 }
@@ -636,7 +518,7 @@ heard(struct lx_radio *radio, const uint8_t *frame, unsigned length, unsigned fr
 		network->elements_length = (uint16_t)(length - 36);
 		memcpy(network->elements, elements, length - 36);
 	}
-	if (radio->sta != NULL && memcmp(radio->target.address, frame + 16, ETH_ALEN) == 0) {
+	if (!radio->awdl_offchannel && radio->sta != NULL && memcmp(radio->target.address, frame + 16, ETH_ALEN) == 0) {
 		radio->signal = (int8_t)signal;
 	}
 	if (signal > network->signal) {
@@ -658,7 +540,7 @@ heard(struct lx_radio *radio, const uint8_t *frame, unsigned length, unsigned fr
 void
 linuxkpi_ieee80211_scan_completed(struct ieee80211_hw *hw, struct cfg80211_scan_info *info)
 {
-	struct lx_radio *radio = radio_of(hw);
+	struct lx_radio *radio = lx_radio_of(hw);
 
 	lx_os_lock();
 	radio->scan = info != NULL && info->aborted ? 3 : 2;
@@ -725,8 +607,8 @@ say_heard(struct lx_radio *radio)
 /* ---- frames ------------------------------------------------------------------------------------------ */
 
 /* A frame for the driver to send: `length` bytes at the returned place, in a buffer the radio can read. */
-static struct sk_buff *
-frame_new(struct lx_radio *radio, unsigned length, uint8_t **bytes)
+struct sk_buff *
+lx_frame_new(struct lx_radio *radio, unsigned length, uint8_t **bytes)
 {
 	struct sk_buff *skb = dev_alloc_skb(length + 256);
 	struct ieee80211_tx_info *info;
@@ -770,7 +652,7 @@ ethernet_send(struct lx_radio *radio, const uint8_t *frame, unsigned length)
 	struct sk_buff *skb;
 	uint8_t *bytes;
 
-	if (radio->vif == NULL || radio->sta == NULL || (skb = frame_new(radio, length, &bytes)) == NULL) {
+	if (radio->vif == NULL || radio->sta == NULL || (skb = lx_frame_new(radio, length, &bytes)) == NULL) {
 		radio->sent_lost++;
 		return (false);
 	}
@@ -953,7 +835,7 @@ michael_failed(struct lx_radio *radio)
 	radio->last_error = ECONNRESET;
 	lx_os_net_link(0);
 	if (station_use(radio)) {
-		if (radio->vif != NULL && radio->sta != NULL && (skb = frame_new(radio, 26, &frame)) != NULL) {
+		if (radio->vif != NULL && radio->sta != NULL && (skb = lx_frame_new(radio, 26, &frame)) != NULL) {
 			frame = management(radio, frame, 0xc0);
 			frame[0] = 14;
 			frame[1] = 0;
@@ -1102,7 +984,7 @@ void
 linuxkpi_ieee80211_rx(struct ieee80211_hw *hw, struct sk_buff *skb, struct ieee80211_sta *sta, struct napi_struct *napi,
     struct list_head *list)
 {
-	struct lx_radio *radio = radio_of(hw);
+	struct lx_radio *radio = lx_radio_of(hw);
 	const struct ieee80211_rx_status *status = IEEE80211_SKB_RXCB(skb);
 
 	radio->frames++;
@@ -1110,12 +992,27 @@ linuxkpi_ieee80211_rx(struct ieee80211_hw *hw, struct sk_buff *skb, struct ieee8
 	if (status->flag & RX_FLAG_8023) {
 		ethernet_received(radio, skb, status->flag);
 	} else if (skb->len >= 36 && (skb->data[0] == 0x80 || skb->data[0] == 0x50)) {	/* a beacon, an answer to a probe */
+		if (skb->data[0] == 0x80 && status->freq && !(status->flag & RX_FLAG_FAILED_FCS_CRC)) {
+			lx_awdl_receive(hw, skb->data, skb->len, status->freq, status->signal, false);
+		}
 		heard(radio, skb->data, skb->len, status->freq, status->signal);
 	} else if (skb->len >= 24 && (skb->data[0] & 0x0c) == 0x00) {
 		radio->others++;
+		if ((skb->data[0] == 0xd0 || skb->data[0] == 0xe0) &&
+		    !(status->flag & (RX_FLAG_FAILED_FCS_CRC | RX_FLAG_DECRYPTED))) {
+			lx_awdl_receive(hw, skb->data, skb->len, status->freq, status->signal, false);
+		}
 		if (station_use(radio)) {
 			management_received(radio, skb->data, skb->len);
 			station_done(radio);
+		}
+	} else if (skb->len >= 24 && (skb->data[0] & 0x0c) == 0x08 && lx_awdl_listening(hw)) {
+		lx_awdl_receive(hw, skb->data, skb->len, status->freq, status->signal, false);
+		if (to_ethernet(skb, (status->flag & RX_FLAG_IV_STRIPPED) != 0)) {
+			ethernet_received(radio, skb, status->flag);
+		} else {
+			radio->others++;
+			radio->group_lost += skb->len >= 10 && (skb->data[4] & 1);
 		}
 	} else if (to_ethernet(skb, (status->flag & RX_FLAG_IV_STRIPPED) != 0)) {
 		ethernet_received(radio, skb, status->flag);
@@ -1359,7 +1256,7 @@ ba_handle(struct work_struct *work)
 		radio->ba_refused += ret != 0;
 		lx_tell("lx: BLOCK ACK for traffic class %u: the access point asks to send aggregates of up to %u frames; the driver "
 		    "takes %u: %d\n", tid, radio->ba[tid].size, params.buf_size, ret);
-		if ((skb = frame_new(radio, 24 + 9, &frame)) == NULL) {
+		if ((skb = lx_frame_new(radio, 24 + 9, &frame)) == NULL) {
 			continue;
 		}
 		frame = management(radio, frame, 0xd0);
@@ -1719,7 +1616,7 @@ station_leave(struct lx_radio *radio)
 		struct sk_buff *skb;
 		uint8_t *frame;
 
-		if ((skb = frame_new(radio, 26, &frame)) != NULL) {	/* deauthentication, reason 3: we are leaving */
+		if ((skb = lx_frame_new(radio, 26, &frame)) != NULL) {	/* deauthentication, reason 3: we are leaving */
 			frame = management(radio, frame, 0xc0);
 			frame[0] = 3;
 			frame[1] = 0;
@@ -1758,6 +1655,8 @@ station_leave(struct lx_radio *radio)
 	}
 	kfree(radio->sta_memory);
 	radio->sta_memory = radio->sta = NULL;
+	kfree(radio->awdl_proto);
+	radio->awdl_proto = NULL;
 	radio->reached = IEEE80211_STA_NOTEXIST;
 	station_open(radio);
 }
@@ -2006,7 +1905,7 @@ station_join(struct lx_radio *radio, const struct hakios_sta_join *what)
 	/* authentication, of the kind that asks nothing ("open system": the passphrase is proved in the handshake) */
 	for (unsigned attempt = 0; attempt < 3 && answer == ANSWER_NONE; attempt++) {
 		radio->answer = ANSWER_NONE;
-		if ((skb = frame_new(radio, 30, &frame)) == NULL) {
+		if ((skb = lx_frame_new(radio, 30, &frame)) == NULL) {
 			break;
 		}
 		frame = management(radio, frame, 0xb0);
@@ -2026,7 +1925,7 @@ station_join(struct lx_radio *radio, const struct hakios_sta_join *what)
 	answer = ANSWER_NONE;
 	for (unsigned attempt = 0; attempt < 3 && answer == ANSWER_NONE; attempt++) {
 		radio->answer = ANSWER_NONE;
-		if ((skb = frame_new(radio, 28 + 300, &frame)) == NULL) {
+		if ((skb = lx_frame_new(radio, 28 + 300, &frame)) == NULL) {
 			break;
 		}
 		frame = management(radio, frame, 0x00);
@@ -2120,7 +2019,15 @@ station_join(struct lx_radio *radio, const struct hakios_sta_join *what)
 	radio->signal = target->signal;
 	radio->joined = true;
 	lx_os_net_link(1);
-	lx_tell("lx: THE NETWORK IS JOINED: frames can pass\n");
+	/*
+	 * The firmware's station power save (ath11k_mac_vif_setup_ps): with the interface joined and idle, the radio
+	 * sleeps between the access point's beacons instead of receiving all the time. Without it the WCN6855 stays
+	 * awake and draws ~0.3 A on a still screen; with it the firmware wakes for beacons' TIM, our frames and the
+	 * group-addressed frames it buffers (the inactivity time is the beacon interval).
+	 */
+	vif->cfg.ps = true;
+	bss_changed(radio, BSS_CHANGED_PS);
+	lx_tell("lx: THE NETWORK IS JOINED: frames can pass (station power save asked of the firmware)\n");
 	return (0);
 out:
 	station_leave(radio);
@@ -2467,6 +2374,12 @@ boundary_channels(struct hakios_sta_channel *channels, unsigned most)
 	return (count);
 }
 
+static int
+boundary_awdl_listen(unsigned frequency)
+{
+	return (lx_awdl_listen(frequency));
+}
+
 static struct hakios_sta_ops boundary = {
 	.power = boundary_power,
 	.scan = boundary_scan,
@@ -2476,6 +2389,7 @@ static struct hakios_sta_ops boundary = {
 	.state = boundary_state,
 	.channels = boundary_channels,
 	.quality = boundary_quality,
+	.awdl_listen = boundary_awdl_listen,
 };
 
 /*

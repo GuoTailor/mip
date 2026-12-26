@@ -1,0 +1,3 @@
+wait 60
+cmd sysctl hw.thermal.battery_temp sysctl kern.hakios.gpu_speed_mhz sysctl hw.thermal.cpu1_temp
+log probe15

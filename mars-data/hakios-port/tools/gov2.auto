@@ -1,0 +1,29 @@
+wait 3
+battery 20
+shot gov2-home
+cmd sysctl kern.hakios.gpu_speed_mhz sysctl kern.hakios.gpu_busy_permille sysctl kern.hakios.gpu_speed_changes
+cmd sysctl hw.thermal.battery_temp sysctl kern.hakios.battery_temperature_c sysctl kern.hakios.battery_current_ma
+cmd sysctl kern.hakios.policy0_mhz sysctl kern.hakios.policy4_mhz sysctl kern.hakios.policy7_mhz
+wait 30
+cmd sysctl hw.thermal.battery_temp sysctl kern.hakios.battery_temperature_c sysctl kern.hakios.battery_current_ma
+cmd sysctl kern.hakios.gpu_speed_mhz sysctl kern.hakios.gpu_busy_permille sysctl kern.hakios.gpu_speed_changes
+cmd open com.apple.Maps
+wait 8
+cmd swipe 0.5 0.7 0.5 0.3 200
+cmd swipe 0.3 0.5 0.7 0.5 200
+cmd swipe 0.5 0.3 0.5 0.7 200
+cmd sysctl kern.hakios.gpu_speed_mhz sysctl kern.hakios.gpu_busy_permille sysctl kern.hakios.gpu_speed_changes
+cmd swipe 0.7 0.5 0.3 0.5 200
+cmd swipe 0.5 0.7 0.5 0.3 200
+cmd pinch 0.5 0.5 0.1 0.3 300
+cmd sysctl kern.hakios.gpu_speed_mhz sysctl kern.hakios.gpu_busy_permille sysctl kern.hakios.gpu_speed_changes
+cmd swipe 0.2 0.5 0.8 0.5 150
+cmd swipe 0.8 0.5 0.2 0.5 150
+cmd swipe 0.5 0.2 0.5 0.8 150
+cmd sysctl kern.hakios.gpu_speed_mhz sysctl kern.hakios.gpu_busy_permille sysctl kern.hakios.gpu_speed_changes
+wait 20
+cmd sysctl hw.thermal.battery_temp sysctl kern.hakios.battery_temperature_c sysctl kern.hakios.battery_current_ma
+cmd sysctl kern.hakios.gpu_speed_mhz sysctl kern.hakios.gpu_speed_changes sysctl kern.hakios.gpu_temp_c
+cmd sysctl kern.hakios.policy0_mhz sysctl kern.hakios.policy4_mhz sysctl kern.hakios.policy7_mhz
+shot gov2-maps
+log gov2

@@ -29,6 +29,11 @@ int board_bt_start(const struct board_bt_controller *controller);
 int board_bt_publish(void);
 void board_bt_unpublish(void);
 
+/* Kern.hakios.bt_state: what the controller's driver has done -- 0 none, 1 coming up, 2 Darwin's, 3 identified only (bt=1),
+ * -1 failed. BlueTool's stand-in (darwin/userland/inject_bluetool.c) answers bluetoothd's boot/init by it. */
+void hakios_bt_state_set(int state);
+int hakios_bt_state_get(void);
+
 /* boot-arg bt=N: a WCN6750 wired as the board's feature "bluetooth-wcn6750" says (board/bt_wcn6750.c); and at the run's
  * end, the controller powered down */
 void hakios_bt_wcn6750_init(void);

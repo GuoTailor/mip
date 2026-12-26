@@ -40,7 +40,13 @@ touch_controller_init(void)
 {
 	int32_t asked = 0;
 
-	if (hakios_board_has(HAKIOS_HAS_TOUCH_FT3658U)) {
+	if (hakios_board_has(HAKIOS_HAS_TOUCH_ST)) {
+		if (CONFIG_TOUCH_ST) {
+			hakios_stfts_init();
+		} else {
+			hakios_say("touch: this board's STMicroelectronics FTM5 has no driver in this kernel (CONFIG_TOUCH_ST)\n");
+		}
+	} else if (hakios_board_has(HAKIOS_HAS_TOUCH_FT3658U)) {
 		if (CONFIG_TOUCH_FTS) {
 			hakios_fts_init();
 		} else {

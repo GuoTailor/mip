@@ -1,0 +1,202 @@
+--- a/sys/compat/linuxkpi/common/include/linux/device.h
++++ b/sys/compat/linuxkpi/common/include/linux/device.h
+@@ -87,10 +87,30 @@
+ 	int (*runtime_idle)(struct device *dev);
+ };
+ 
++struct device;
++struct device_driver;
++struct kobj_uevent_env;
++
++/* What a bus of the Linux device model is, as mhi's host (kernel/lx) registers it. */
++struct bus_type {
++	const char	*name;
++	const char	*dev_name;
++	int		(*match)(struct device *dev, const struct device_driver *drv);
++	int		(*uevent)(const struct device *dev, struct kobj_uevent_env *env);
++	int		(*probe)(struct device *dev);
++	void		(*remove)(struct device *dev);
++	void		(*shutdown)(struct device *dev);
++	const struct attribute_group **dev_groups;
++	const struct attribute_group **bus_groups;
++	const struct dev_pm_ops *pm;
++};
++
+ struct device_driver {
+ 	const char	*name;
+ 	const struct dev_pm_ops *pm;
+ 	const struct of_device_id *of_match_table;
++	struct bus_type	*bus;
++	struct module	*owner;
+ 
+ 	void (*shutdown) (struct device *);
+ 	void (*coredump) (struct device *);
+@@ -127,6 +147,14 @@
+ 	const struct attribute_group **groups;
+ 	struct fwnode_handle *fwnode;
+ 	struct device_node *of_node;	/* the device's node of the device tree */
++	struct bus_type	*bus;
++	u64		*dma_mask;
++	u64		coherent_dma_mask;
++	/* kernel/lx's own: the name, the reference count and where a registered device is listed */
++	char		lx_name[64];
++	int		lx_ref;
++	bool		lx_registered;
++	struct device	*lx_next;
+ 	struct cdev	*backlight_dev;
+ 	struct backlight_device	*bd;
+ 
+@@ -343,21 +371,21 @@
+ 	dev->driver_data = data;
+ }
+ 
++struct device *lx_device_get(struct device *dev);
++void lx_device_put(struct device *dev);
++
+ static inline struct device *
+ get_device(struct device *dev)
+ {
+ 
+-	if (dev)
+-		kobject_get(&dev->kobj);
+-
+-	return (dev);
++	return (lx_device_get(dev));
+ }
+ 
+ static inline char *
+ dev_name(const struct device *dev)
+ {
+ 
+-	return kobject_name(&dev->kobj);
++	return ((char *)dev->lx_name);
+ }
+ 
+ static inline bool
+@@ -367,15 +394,15 @@
+ 	return (false);
+ }
+ 
++int lx_dev_set_name(struct device *dev, const char *fmt, ...);
+ #define	dev_set_name(_dev, _fmt, ...)					\
+-	kobject_set_name(&(_dev)->kobj, (_fmt), ##__VA_ARGS__)
++	lx_dev_set_name((_dev), (_fmt), ##__VA_ARGS__)
+ 
+ static inline void
+ put_device(struct device *dev)
+ {
+ 
+-	if (dev)
+-		kobject_put(&dev->kobj);
++	lx_device_put(dev);
+ }
+ 
+ struct class *lkpi_class_create(const char *name);
+@@ -420,52 +447,21 @@
+  * implies register and register assumes the device fields have been
+  * setup appropriately before being called.
+  */
++void lx_device_initialize(struct device *dev);
++int lx_device_add(struct device *dev);
++
+ static inline void
+ device_initialize(struct device *dev)
+ {
+-	device_t bsddev = NULL;
+-	int unit = -1;
+-
+-	if (dev->devt) {
+-		unit = MINOR(dev->devt);
+-		bsddev = devclass_get_device(dev->class->bsdclass, unit);
+-		dev->bsddev_attached_here = false;
+-	} else if (dev->parent == NULL) {
+-		bsddev = devclass_get_device(dev->class->bsdclass, 0);
+-		dev->bsddev_attached_here = false;
+-	} else {
+-		dev->bsddev_attached_here = true;
+-	}
+-
+-	if (bsddev == NULL && dev->parent != NULL) {
+-		bsddev = device_add_child(dev->parent->bsddev,
+-		    dev->class->kobj.name, unit);
+-	}
+ 
+-	if (bsddev != NULL)
+-		device_set_softc(bsddev, dev);
+-
+-	dev->bsddev = bsddev;
+-	MPASS(dev->bsddev != NULL);
+-	kobject_init(&dev->kobj, &linux_dev_ktype);
+-
+-	spin_lock_init(&dev->devres_lock);
+-	INIT_LIST_HEAD(&dev->devres_head);
++	lx_device_initialize(dev);
+ }
+ 
+ static inline int
+ device_add(struct device *dev)
+ {
+-	if (dev->bsddev != NULL) {
+-		if (dev->devt == 0)
+-			dev->devt = makedev(0, device_get_unit(dev->bsddev));
+-	}
+-	kobject_add(&dev->kobj, &dev->class->kobj, dev_name(dev));
+ 
+-	if (dev->groups)
+-		return (sysfs_create_groups(&dev->kobj, dev->groups));
+-
+-	return (0);
++	return (lx_device_add(dev));
+ }
+ 
+ static inline void
+@@ -552,19 +548,13 @@
+ 	put_device(dev);
+ }
+ 
++void lx_device_del(struct device *dev);
++
+ static inline void
+ device_del(struct device *dev)
+ {
+-	device_t bsddev;
+-
+-	bsddev = dev->bsddev;
+-	dev->bsddev = NULL;
+ 
+-	if (bsddev != NULL && dev->bsddev_attached_here) {
+-		bus_topo_lock();
+-		device_delete_child(device_get_parent(bsddev), bsddev);
+-		bus_topo_unlock();
+-	}
++	lx_device_del(dev);
+ }
+ 
+ static inline void
+@@ -751,4 +741,26 @@
+ #define	devm_device_add_group(dev, group)	\
+ 	lkpi_devm_device_add_group(dev, group)
+ 
++/* the device model of kernel/lx (bus, driver, children, wakeup) */
++int bus_register(const struct bus_type *bus);
++void bus_unregister(const struct bus_type *bus);
++int driver_register(struct device_driver *drv);
++void driver_unregister(struct device_driver *drv);
++int device_for_each_child(struct device *dev, void *data,
++    int (*fn)(struct device *child, void *data));
++
++static inline int
++device_init_wakeup(struct device *dev, bool enable)
++{
++
++	return (0);
++}
++
++static inline int
++add_uevent_var(struct kobj_uevent_env *env, const char *format, ...)
++{
++
++	return (0);
++}
++
+ #endif	/* _LINUXKPI_LINUX_DEVICE_H_ */

@@ -5,6 +5,7 @@
 #
 #   Linux's ath11k        drivers/net/wireless/ath/ath11k of a pinned release of Linux
 #                         (BSD-3-Clause-Clear; the one header of ath/ it includes is ISC);
+#                         patched with kernel/lx/ath11k-patches/*.patch (the WCN6851 support);
 #   FreeBSD's LinuxKPI    the headers with which FreeBSD compiles Linux drivers, with the kernel
 #                         headers those are written against (BSD-2-Clause, of a pinned release
 #                         of FreeBSD); patched with kernel/lx/patches/*.patch. Its source files
@@ -29,7 +30,7 @@
 #   FREEBSD   15.1-RELEASE, the first release whose LinuxKPI is at Linux 7.0.
 #
 # What comes out, in $XNUDEPS/build/ath11k (beside the kernel's tree, kernel/env.sh):
-#   src/ath11k/        the driver's files, untouched       freebsd/sys/   FreeBSD's, patched
+#   src/ath11k/        the driver's files, patched       freebsd/sys/   FreeBSD's, patched
 #   out/ath11k.o       the object for the kernel           out/stubs.txt  what is not there yet
 # Needs on this machine: curl, tar, xz, sha256sum, patch, awk, clang, and the kernel's linker
 # ($XNUDEPS/host/bin/ld64: kernel/build.sh first). The two archives are 150 and 253 MB and are kept.
@@ -39,6 +40,7 @@ set -e
 VERSION=7.0.14
 SHA256=de9999b784d2293f00d39c62d8f92a08ab8a54bc4e80ffd250a0c09cb07a0f98
 ROOT=$(cd "$(dirname "$(readlink -f "$0")")/../.." && pwd)
+W=$ROOT/kernel/lx
 # shellcheck source=../env.sh
 source "$ROOT/kernel/env.sh"
 B=$XNUDEPS/build/ath11k
@@ -46,14 +48,21 @@ ATH=drivers/net/wireless/ath
 mkdir -p "$B"
 cd "$B"
 
-if [ "$(cat src/.release 2>/dev/null)" != "$VERSION $SHA256" ]; then
+if command -v shasum >/dev/null 2>&1; then
+	sha256_check() { shasum -a 256 -c --status; }
+else
+	sha256_check() { sha256sum -c --quiet; }
+fi
+
+APATCHES=$(cat "$W"/ath11k-patches/*.patch 2>/dev/null | sha256sum | cut -d' ' -f1)
+if [ "$(cat src/.release 2>/dev/null)" != "$VERSION $SHA256 mhi $APATCHES" ]; then
 	[ -f linux-$VERSION.tar.xz ] || curl -sL --fail -o linux-$VERSION.tar.xz \
 		https://cdn.kernel.org/pub/linux/kernel/v${VERSION%%.*}.x/linux-$VERSION.tar.xz
-	echo "$SHA256  linux-$VERSION.tar.xz" | sha256sum -c --quiet
+	echo "$SHA256  linux-$VERSION.tar.xz" | sha256_check
 	rm -rf src unpacked
 	mkdir unpacked
 	tar xJf linux-$VERSION.tar.xz -C unpacked --strip-components=1 linux-$VERSION/$ATH/ath11k \
-		linux-$VERSION/$ATH/spectral_common.h
+		linux-$VERSION/$ATH/spectral_common.h linux-$VERSION/drivers/bus/mhi
 	# every file must say itself that it may be used so: the licence is checked, not assumed
 	for f in unpacked/$ATH/ath11k/*.[ch] unpacked/$ATH/spectral_common.h; do
 		case "$(head -6 "$f")" in
@@ -62,14 +71,49 @@ if [ "$(cat src/.release 2>/dev/null)" != "$VERSION $SHA256" ]; then
 		*) echo "lx/build.sh: $f does not carry the licence expected" >&2; exit 1 ;;
 		esac
 	done
-	mkdir src
+	for f in unpacked/drivers/bus/mhi/common.h unpacked/drivers/bus/mhi/host/*.[ch]; do
+		case "$(head -6 "$f")" in
+		*"SPDX-License-Identifier: GPL-2.0"*) ;;
+		*) echo "lx/build.sh: $f does not carry the licence expected" >&2; exit 1 ;;
+		esac
+	done
+	mkdir -p src/mhi
 	mv unpacked/$ATH/ath11k src/ath11k
 	mv unpacked/$ATH/spectral_common.h src/
+	mv unpacked/drivers/bus/mhi/common.h src/mhi/common.h
+	mv unpacked/drivers/bus/mhi/host src/mhi/host
 	rm -rf unpacked
-	echo "$VERSION $SHA256" > src/.release
+	for p in "$W"/ath11k-patches/*.patch; do
+		[ -f "$p" ] && patch -s --no-backup-if-mismatch -d src/ath11k -p1 < "$p"
+	done
+	echo "$VERSION $SHA256 mhi $APATCHES" > src/.release
 fi
+# UniXNU/Ath12kWifi (BSD-2-Clause-Patent): the freestanding protocol core
+# used for AWDL (peer sync, channel sequence, PSF/MIF, data encap/decap).
+AWDL_REV=1846d2db2bc0adba9ce5a3de7283a958544ef94c
+AWDL=$B/awdl/$AWDL_REV
+mkdir -p "$AWDL"
+awdl_source() {
+	local file=$AWDL/${1##*/} pristine=$AWDL/${1##*/}.pristine sha=$2
+	if [ ! -f "$pristine" ]; then
+		if [ -f "$file" ] && echo "$sha  $file" | sha256_check 2>/dev/null; then
+			mv "$file" "$pristine"
+		else
+			curl -fsSL --retry 2 -o "$pristine.part" "https://raw.githubusercontent.com/UniXNU/Ath12kWifi/$AWDL_REV/$1"
+			echo "$sha  $pristine.part" | sha256_check
+			mv "$pristine.part" "$pristine"
+		fi
+	fi
+	cp "$pristine" "$file"
+}
+awdl_source include/nw_awdl_proto.h b26a394aa2b3f209b13911eb93d5e63148d413d7485cdf57605749b5b22e0c73
+awdl_source include/nw_p2p_awdl.h 665cde5573970d756e143fabcdbd49b4b447e4a9adf4397594377f2d80918558
+awdl_source src/nw_awdl_proto.c 51c8701cbdfbaa05423f64bd60603401e34f7e4c4c309fddbb7c597b256a9b53
+awdl_source src/nw_p2p_awdl.c ffb8dd54c2bc42d7b46e3af9d5731ab82b65c4be2c910a9382c13c0eb4148d10
+for p in "$W"/awdl-patches/*.patch; do
+	[ -f "$p" ] && patch -s --no-backup-if-mismatch -d "$AWDL" -p0 < "$p"
+done
 [ "$1" = fetch ] && { echo "lx/build.sh: ath11k of Linux $VERSION: $B/src/ath11k"; exit 0; }
-W=$ROOT/kernel/lx
 
 # --- FreeBSD's LinuxKPI and the kernel headers under it, with our patches on top. When the patches
 # change, the tree is taken from the archive again (as components/metal/tools/mk-mesa.sh does with Mesa's).
@@ -83,7 +127,7 @@ PATCHES=$(cat "$W"/patches/*.patch 2>/dev/null | sha256sum | cut -d' ' -f1)
 if [ "$(cat freebsd/.release 2>/dev/null)" != "$FREEBSD $FREEBSD_SHA256 $PATCHES" ]; then
 	[ -f freebsd-$FREEBSD-src.txz ] || curl -sL --fail -o freebsd-$FREEBSD-src.txz \
 		https://download.freebsd.org/releases/amd64/$FREEBSD-RELEASE/src.txz
-	echo "$FREEBSD_SHA256  freebsd-$FREEBSD-src.txz" | sha256sum -c --quiet
+	echo "$FREEBSD_SHA256  freebsd-$FREEBSD-src.txz" | sha256_check
 	rm -rf freebsd gen obj
 	mkdir freebsd
 	tar xJf freebsd-$FREEBSD-src.txz -C freebsd --strip-components=2 usr/src/COPYRIGHT \
@@ -116,7 +160,8 @@ if [ ! -d gen ]; then
 fi
 
 # --- compile: the driver's files that are built so far, and ours
-DRIVER="core hal qmi ce hw fw htc wmi mac reg peer dp dp_rx dp_tx hal_rx hal_tx dbring p2p"
+DRIVER="core hal qmi ce hw fw htc wmi mac reg peer dp dp_rx dp_tx hal_rx hal_tx dbring p2p pci pcic mhi"
+MHI="init main pm boot"
 export IPHONEOS_DEPLOYMENT_TARGET=16.5
 CC="clang -target arm64-apple-darwin"
 LD=$XNUDEPS/host/bin/ld64
@@ -126,8 +171,9 @@ CFLAGS="-mkernel -mgeneral-regs-only -fno-builtin -fno-common -ffreestanding -fn
 	-I$W/include -Igen -I$S -I$S/contrib/ck/include
 	-I$S/compat/linuxkpi/common/include -I$S/compat/linuxkpi/dummy/include
 	-include $S/compat/linuxkpi/common/include/linux/kconfig.h -DLINUXKPI_VERSION=70000"
-DFLAGS="-Isrc/ath11k -Isrc -include $W/include/lx_prelude.h -DCONFIG_ATH11K_AHB -DCONFIG_ATH11K_DEBUG
-	-DKBUILD_MODNAME=\"ath11k\""
+DFLAGS="-Isrc/ath11k -Isrc -Isrc/mhi/host -Isrc/mhi -include $W/include/lx_prelude.h -DCONFIG_ATH11K_AHB -DCONFIG_ATH11K_PCI
+	-DCONFIG_ATH11K_DEBUG -DKBUILD_MODNAME=\"ath11k\""
+MHI_FLAGS="-Isrc/mhi/host -Isrc/mhi -include $W/include/lx_prelude.h -DKBUILD_MODNAME=\"mhi\""
 # two headers are the kernel's: what it offers this object (kernel/lx/include/lx_os.h), and its QMI
 # helpers (kernel/lx/include/linux/soc/qcom/qmi.h)
 for h in lx qmi; do
@@ -145,14 +191,16 @@ compile() {		# compile SOURCE OBJECT [FLAGS]: only when the object is older than
 	$CC $CFLAGS "$@" -MMD -MF "$obj.d" -c "$src" -o "$obj" 2> "$obj.err" || rm -f "$obj"
 }
 for f in $DRIVER; do compile src/ath11k/$f.c obj/ath11k_$f.o $DFLAGS & done
-for f in "$W"/src/*.c; do [ -f "$f" ] && compile "$f" obj/lx_$(basename "$f" .c).o $DFLAGS -I$W/src & done
+for f in $MHI; do compile src/mhi/host/$f.c obj/mhi_$f.o $MHI_FLAGS & done
+for f in "$W"/src/*.c; do [ -f "$f" ] && compile "$f" obj/lx_$(basename "$f" .c).o $DFLAGS -I$W/src -I$AWDL & done
+for f in nw_awdl_proto nw_p2p_awdl; do compile "$AWDL/$f.c" "obj/$f.o" $DFLAGS -I$W/awdl & done
 wait
 bad=
 for f in obj/*.err; do
 	[ -s "$f" ] && [ ! -f "${f%.err}" ] && { echo "--- $(basename "$f" .o.err)"; grep -m6 -A3 "error:" "$f"; bad=1; }
 done
 [ -z "$bad" ] || exit 1
-OBJECTS=$(for f in $DRIVER; do echo obj/ath11k_$f.o; done; for f in "$W"/src/*.c; do echo obj/lx_$(basename "$f" .c).o; done)
+OBJECTS=$(for f in $DRIVER; do echo obj/ath11k_$f.o; done; for f in $MHI; do echo obj/mhi_$f.o; done; for f in "$W"/src/*.c; do echo obj/lx_$(basename "$f" .c).o; done; for f in nw_awdl_proto nw_p2p_awdl; do echo obj/$f.o; done)
 
 # --- tie it all into one object. What it then still wants is one of three things: a call of the
 # kernel's (board/lx.h; the QMI helpers; the handful of C library functions XNU has under the same
@@ -160,7 +208,7 @@ OBJECTS=$(for f in $DRIVER; do echo obj/ath11k_$f.o; done; for f in "$W"/src/*.c
 # mistake. The second kind gets a stub each that says its name and answers 0; anything else
 # missing ends the build.
 KERNEL="memcmp memcpy memmove memset strcmp strncmp strlen strchr strrchr strlcpy strlcat bzero
-	snprintf vsnprintf __stack_chk_fail __stack_chk_guard"
+	snprintf vsnprintf strtoul __stack_chk_fail __stack_chk_guard"
 $LD -r -arch arm64 $OBJECTS -o out/all.o 2> out/ld.err || { cat out/ld.err; exit 1; }
 llvm-nm -u --format=just-symbols out/all.o | sed 's/^_//' | sort > out/undefined.txt
 : > out/stubs.txt
@@ -180,7 +228,7 @@ done
 [ -z "$missing" ] || exit 1
 $CC -c out/stubs.s -o out/stubs.o
 # four names are shown: where the kernel enters (lx_prepare(), lx_start(), lx_stop() and lx_transmit() of board/lx.h)
-printf '_lx_prepare\n_lx_start\n_lx_stop\n_lx_transmit\n' > out/exported.txt
+printf '_lx_prepare\n_lx_start\n_lx_stop\n_lx_transmit\n_lx_qrtr_open\n_lx_qrtr_send\n_lx_qrtr_lookup\n_lx_qrtr_close\n' > out/exported.txt
 $LD -r -arch arm64 -exported_symbols_list out/exported.txt out/all.o out/stubs.o -o out/ath11k.o 2> out/ld.err ||
 	{ cat out/ld.err; exit 1; }
 rm -f out/all.o

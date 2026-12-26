@@ -1,0 +1,37 @@
+--- /tmp/mesa-orig/mesa-26.2.5/src/gallium/drivers/freedreno/a6xx/fd6_rasterizer.cc	2026-10-14 23:12:24
++++ mesa-26.2.5/src/gallium/drivers/freedreno/a6xx/fd6_rasterizer.cc	2026-12-19 08:47:44
+@@ -21,7 +21,7 @@
+ struct fd_ringbuffer *
+ __fd6_setup_rasterizer_stateobj(struct fd_context *ctx,
+                                 const struct pipe_rasterizer_state *cso,
+-                                bool primitive_restart)
++                                bool primitive_restart, bool window_space)
+ {
+    float psize_min, psize_max;
+ 
+@@ -41,11 +41,14 @@
+    fd_crb crb(ctx->pipe, nreg);
+ 
+    crb.add(GRAS_CL_CNTL(CHIP,
+-                 .znear_clip_disable = !cso->depth_clip_near,
+-                 .zfar_clip_disable = !cso->depth_clip_far,
++                 .znear_clip_disable = window_space || !cso->depth_clip_near,
++                 .zfar_clip_disable = window_space || !cso->depth_clip_far,
++                 .clip_disable = window_space,
+                  .z_clamp_enable = cso->depth_clamp || CHIP >= A7XX,
+                  .zero_gb_scale_z = cso->clip_halfz,
+                  .vp_clip_code_ignore = 1,
++                 .vp_xform_disable = window_space,
++                 .persp_division_disable = window_space,
+            )
+    );
+ 
+@@ -163,7 +166,7 @@
+ 
+    for (unsigned i = 0; i < ARRAY_SIZE(so->stateobjs); i++)
+       if (so->stateobjs[i])
+-         fd_ringbuffer_del(so->stateobjs[i]);
++         fd_ringbuffer_del_site(so->stateobjs[i], FD_RING_SITE_OBJ_CSO_DEL);
+ 
+    FREE(hwcso);
+ }

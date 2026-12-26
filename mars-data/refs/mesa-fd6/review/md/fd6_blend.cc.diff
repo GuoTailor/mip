@@ -1,0 +1,11 @@
+--- /tmp/mesa-orig/mesa-26.2.5/src/gallium/drivers/freedreno/a6xx/fd6_blend.cc	2026-10-14 23:12:24
++++ mesa-26.2.5/src/gallium/drivers/freedreno/a6xx/fd6_blend.cc	2026-12-19 08:47:44
+@@ -184,7 +184,7 @@
+ 
+    util_dynarray_foreach (&so->variants, struct fd6_blend_variant *, vp) {
+       struct fd6_blend_variant *v = *vp;
+-      fd_ringbuffer_del(v->stateobj);
++      fd_ringbuffer_del_site(v->stateobj, FD_RING_SITE_OBJ_CSO_DEL);
+    }
+ 
+    ralloc_free(so);

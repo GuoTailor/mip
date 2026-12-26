@@ -59,3 +59,34 @@ qemu-kernel.log
 
 # the board lock bench takes for a run (BOARD.lock at the top)
 /*.lock
+
+# --- mars-ios26-port additions: the phone's own inputs this port builds with ---
+!/arch/arm64/boot/dts/mars/
+!/arch/arm64/boot/identity.h
+!/firmware/mars/
+!/firmware/mars/**
+/zword-cache/
+
+# --- mars-data: copied working files; never images, backups, dumps or logs ---
+/mars-data/**/tmp-*/
+/mars-data/**/live-*/
+/mars-data/**/__pycache__/
+/mars-data/**/*.img
+/mars-data/**/*.apfs
+/mars-data/**/*.raw
+/mars-data/**/*.ipsw
+/mars-data/**/*.log
+/mars-data/**/*.dmg
+/mars-data/**/*.delta.gz
+/mars-data/**/*.blocks
+# (small inputs copied from mars-data despite the kernel's global *.bin/*.dtb rules)
+!/mars-data/inputs/**
+!/mars-data/gpt/**
+!/mars-data/iphone17-2/**
+!/mars-data/refs/iphone17-2/**
+!/mars-data/hakios-port/inputs/**
+!/mars-data/hakios-port/gpt-analysis/**
+# subrepo snapshots: nested .gitignore files were removed; re-include their board inputs
+!/subrepos/Mu-Silicium-ref/Resources/DTBs/mars.dtb
+!/subrepos/Mu-Silicium-ref/Platforms/Xiaomi/marsPkg/**
+!/subrepos/mars26/userland/firmware-a660/**

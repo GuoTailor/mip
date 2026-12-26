@@ -1,0 +1,11 @@
+# diag2: unlock, dump processes and Control Center / SystemGroup / Preferences state, open CC, dump processes again
+/hakios/bin/rwtouch wait 45 swipe 0.5 0.985 0.5 0.3 200 wait 5 tap 0.678 0.382 wait 35
+/hakios/bin/rwtouch ps
+/hakios/bin/rwtouch ls /private/var/mobile/Library/ControlCenter 50
+/hakios/bin/rwtouch ls /private/var/containers/Shared/SystemGroup 50
+/hakios/bin/rwtouch ls /private/var/mobile/Library/Preferences 120
+/hakios/bin/rwtouch ls /private/var/mobile/Library/SpringBoard 50
+/hakios/bin/rwtouch swipe 0.92 0.01 0.92 0.45 250 wait 8
+/hakios/bin/rwtouch ps
+echo cc-open
+/hakios/bin/rwtouch wait 3000

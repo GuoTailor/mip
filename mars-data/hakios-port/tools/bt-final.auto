@@ -1,0 +1,11 @@
+wait-log 180 bt-uart: identification complete
+wait 25
+cmd url prefs:root=Bluetooth
+wait 12
+shot final_bt1
+wait 8
+shot final_bt2
+cmd sysctl kern.hakios.battery_soc
+log final
+battery 10
+stop

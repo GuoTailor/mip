@@ -1,0 +1,41 @@
+--- /tmp/mesa-orig/mesa-26.2.5/src/gallium/drivers/freedreno/a6xx/fd6_compute.cc	2026-10-14 23:12:24
++++ mesa-26.2.5/src/gallium/drivers/freedreno/a6xx/fd6_compute.cc	2026-12-19 08:47:44
+@@ -170,21 +170,26 @@
+          struct ir3_shader_variant *v =
+             ir3_shader_variant(ir3_get_shader(hwcso), key, false, &ctx->debug);
+          if (v) {
+-            cp->stateobj = fd_ringbuffer_new_shareable_object(ctx->pipe, 0x1000);
++            cp->stateobj = fd_ringbuffer_or_sink(
++                  fd_ringbuffer_new_shareable_object(ctx->pipe, 0x1000));
+             fd_cs cs(cp->stateobj);
+             with_crb (cs, 9)
+                cs_program_emit<CHIP>(screen, crb, v);
+             fd6_emit_shader<CHIP>(screen, cs, v);
+ 
+-            cp->v = v;
++            if (!fd_ringbuffer_is_sink(cp->stateobj))
++               cp->v = v;
+          }
+       }
+ 
+       simple_mtx_unlock(&lock);
+    }
+ 
+-   fd_cs cs(ctx->batch->draw);
++   if (!cp->v)
++      return;
+ 
++   fd_cs cs(fd_batch_draw_probe(ctx->batch, "fd6_launch_grid"));
++
+    fd6_set_render_mode<CHIP>(cs, {RM6_COMPUTE});
+ 
+    trace_start_compute(&ctx->batch->trace, cs, !!info->indirect, info->work_dim,
+@@ -321,7 +326,7 @@
+    struct fd6_compute_state *hwcso = (struct fd6_compute_state *)_hwcso;
+    ir3_shader_state_delete(pctx, hwcso->hwcso);
+    if (hwcso->stateobj)
+-      fd_ringbuffer_del(hwcso->stateobj);
++      fd_ringbuffer_del_site(hwcso->stateobj, FD_RING_SITE_OBJ_CSO_DEL);
+    free(hwcso);
+ }
+ 

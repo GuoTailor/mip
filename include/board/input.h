@@ -66,6 +66,8 @@ void hakios_virtio_input_init(void);   /* boot-arg virtio_input=1: QEMU's virtio
 void hakios_rpmh_lock(void);          /* APPS DRV2/TCS0 transaction; thread context only */
 void hakios_rpmh_unlock(void);
 void hakios_fts_init(void);             /* touchscreen=1: FocalTech FT3658U (feature touch-ft3658u) */
+void hakios_stfts_init(void);           /* touchscreen=1: STMicroelectronics FTM5 (feature touch-st) */
+void hakios_stfts_quiesce(void);        /* its polling stopped, the chip powered off: at the run's end and on a panic's way out */
 void hakios_ft5x06_init(void);          /* touchscreen=1: a FocalTech FT5x06-family controller on I2C (feature touch-ft5x06) */
 void hakios_ft5x06_quiesce(void);       /* its polling stopped, the chip powered off: at the run's end and on a panic's way out */
 void hakios_goodix_init(void);         /* boot-arg touchscreen=1: the phone's Goodix or FocalTech touch screen */
@@ -159,7 +161,8 @@ void hakios_gpu_mapped(void);
 /* false: the SMMU's TLB did not say it had forgotten them -- the pages are to stay the GPU's, not go back */
 bool hakios_gpu_unmap(uint64_t address, uint64_t size);
 void hakios_gpu_to_memory(void *start, uint64_t size);
-uint32_t hakios_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t count);
+uint32_t hakios_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t count,
+    void (*before_send)(uint32_t fence, void *arg), void *arg);
 bool hakios_gpu_done(uint32_t fence);
 uint32_t hakios_gpu_last(void);
 void hakios_gpu_worked(uint64_t *microseconds, uint32_t *submissions, uint32_t by[7]);

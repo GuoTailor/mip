@@ -1,0 +1,134 @@
+--- /tmp/mesa-orig/mesa-26.2.5/src/gallium/drivers/freedreno/a6xx/fd6_context.cc	2026-10-14 23:12:24
++++ mesa-26.2.5/src/gallium/drivers/freedreno/a6xx/fd6_context.cc	2026-12-19 08:47:44
+@@ -37,19 +37,19 @@
+       fd6_descriptor_set_invalidate(&fd6_ctx->descriptor_sets[i]);
+ 
+    if (fd6_ctx->streamout_disable_stateobj)
+-      fd_ringbuffer_del(fd6_ctx->streamout_disable_stateobj);
++      fd_ringbuffer_del_site(fd6_ctx->streamout_disable_stateobj, FD_RING_SITE_OBJ_CSO_DEL);
+ 
+    if (fd6_ctx->sample_locations_disable_stateobj)
+-      fd_ringbuffer_del(fd6_ctx->sample_locations_disable_stateobj);
++      fd_ringbuffer_del_site(fd6_ctx->sample_locations_disable_stateobj, FD_RING_SITE_OBJ_CSO_DEL);
+ 
+    if (fd6_ctx->sysmem_preamble)
+-      fd_ringbuffer_del(fd6_ctx->sysmem_preamble);
++      fd_ringbuffer_del_site(fd6_ctx->sysmem_preamble, FD_RING_SITE_OBJ_CSO_DEL);
+ 
+    if (fd6_ctx->gmem_preamble)
+-      fd_ringbuffer_del(fd6_ctx->gmem_preamble);
++      fd_ringbuffer_del_site(fd6_ctx->gmem_preamble, FD_RING_SITE_OBJ_CSO_DEL);
+ 
+    if (fd6_ctx->restore)
+-      fd_ringbuffer_del(fd6_ctx->restore);
++      fd_ringbuffer_del_site(fd6_ctx->restore, FD_RING_SITE_OBJ_CSO_DEL);
+ 
+    fd_context_destroy(pctx);
+ 
+@@ -57,7 +57,12 @@
+       fd_bo_del(fd6_ctx->vsc_draw_strm);
+    if (fd6_ctx->vsc_prim_strm)
+       fd_bo_del(fd6_ctx->vsc_prim_strm);
+-   fd_bo_del(fd6_ctx->control_mem);
++   if (fd6_ctx->control_mem)
++      fd_bo_del(fd6_ctx->control_mem);
++   if (fd6_ctx->zero_desc_mem)
++      fd_bo_del(fd6_ctx->zero_desc_mem);
++   if (fd6_ctx->zero_ubo_mem)
++      fd_bo_del(fd6_ctx->zero_ubo_mem);
+ 
+    fd_context_cleanup_common_vbos(&fd6_ctx->base);
+ 
+@@ -113,7 +118,7 @@
+ {
+    struct fd6_vertex_stateobj *so = (struct fd6_vertex_stateobj *)hwcso;
+ 
+-   fd_ringbuffer_del(so->stateobj);
++   fd_ringbuffer_del_site(so->stateobj, FD_RING_SITE_OBJ_CSO_DEL);
+    FREE(hwcso);
+ }
+ 
+@@ -162,7 +167,7 @@
+       fd_context_add_map(ctx, FD_DIRTY_BLEND_DUAL,
+                          BIT(FD6_GROUP_PROG_KEY));
+    }
+-   fd_context_add_map(ctx, FD_DIRTY_RASTERIZER, BIT(FD6_GROUP_RASTERIZER));
++   fd_context_add_map(ctx, FD_DIRTY_RASTERIZER | FD_DIRTY_PROG, BIT(FD6_GROUP_RASTERIZER));
+    fd_context_add_map(ctx,
+                       FD_DIRTY_FRAMEBUFFER | FD_DIRTY_RASTERIZER_DISCARD |
+                          FD_DIRTY_PROG | FD_DIRTY_BLEND_DUAL,
+@@ -177,17 +182,23 @@
+    fd_context_add_map(ctx, FD_DIRTY_BLEND_COHERENT,
+       BIT(FD6_GROUP_PRIM_MODE_SYSMEM) | BIT(FD6_GROUP_PRIM_MODE_GMEM));
+ 
+-   fd_context_add_shader_map(ctx, MESA_SHADER_VERTEX, FD_DIRTY_SHADER_TEX,
++   fd_context_add_shader_map(ctx, MESA_SHADER_VERTEX,
++                             FD_DIRTY_SHADER_PROG | FD_DIRTY_SHADER_TEX,
+                              BIT(FD6_GROUP_VS_TEX));
+-   fd_context_add_shader_map(ctx, MESA_SHADER_TESS_CTRL, FD_DIRTY_SHADER_TEX,
++   fd_context_add_shader_map(ctx, MESA_SHADER_TESS_CTRL,
++                             FD_DIRTY_SHADER_PROG | FD_DIRTY_SHADER_TEX,
+                              BIT(FD6_GROUP_HS_TEX));
+-   fd_context_add_shader_map(ctx, MESA_SHADER_TESS_EVAL, FD_DIRTY_SHADER_TEX,
++   fd_context_add_shader_map(ctx, MESA_SHADER_TESS_EVAL,
++                             FD_DIRTY_SHADER_PROG | FD_DIRTY_SHADER_TEX,
+                              BIT(FD6_GROUP_DS_TEX));
+-   fd_context_add_shader_map(ctx, MESA_SHADER_GEOMETRY, FD_DIRTY_SHADER_TEX,
++   fd_context_add_shader_map(ctx, MESA_SHADER_GEOMETRY,
++                             FD_DIRTY_SHADER_PROG | FD_DIRTY_SHADER_TEX,
+                              BIT(FD6_GROUP_GS_TEX));
+-   fd_context_add_shader_map(ctx, MESA_SHADER_FRAGMENT, FD_DIRTY_SHADER_TEX,
++   fd_context_add_shader_map(ctx, MESA_SHADER_FRAGMENT,
++                             FD_DIRTY_SHADER_PROG | FD_DIRTY_SHADER_TEX,
+                              BIT(FD6_GROUP_FS_TEX));
+-   fd_context_add_shader_map(ctx, MESA_SHADER_COMPUTE, FD_DIRTY_SHADER_TEX,
++   fd_context_add_shader_map(ctx, MESA_SHADER_COMPUTE,
++                             FD_DIRTY_SHADER_PROG | FD_DIRTY_SHADER_TEX,
+                              BIT(FD6_GROUP_CS_TEX));
+ 
+    fd_context_add_shader_map(ctx, MESA_SHADER_VERTEX,
+@@ -279,7 +290,7 @@
+    fd6_image_init<CHIP>(pctx);
+ 
+    /* after fd_context_init() to override memory_barrier/texture_barrier(): */
+-   fd6_barrier_init(pctx);
++   fd6_barrier_init<CHIP>(pctx);
+ 
+    util_blitter_set_texture_multisample(fd6_ctx->base.blitter, true);
+ 
+@@ -300,10 +311,33 @@
+    fd6_ctx->control_mem =
+       fd_bo_new(screen->dev, 0x1000, 0, "control");
+ 
+-   fd_context_add_private_bo(&fd6_ctx->base, fd6_ctx->control_mem);
++   if (fd6_ctx->control_mem) {
++      fd_context_add_private_bo(&fd6_ctx->base, fd6_ctx->control_mem);
+ 
+-   memset(fd_bo_map(fd6_ctx->control_mem), 0, sizeof(struct fd6_control));
++      void *ctrl = fd_bo_map(fd6_ctx->control_mem);
++      if (ctrl)
++         memset(ctrl, 0, sizeof(struct fd6_control));
++   }
+ 
++   fd6_ctx->zero_desc_mem =
++      fd_bo_new(screen->dev, 0x1000, FD_BO_GPUREADONLY, "zero_desc");
++   if (fd6_ctx->zero_desc_mem) {
++      fd_context_add_private_bo(&fd6_ctx->base, fd6_ctx->zero_desc_mem);
++      void *zero_desc = fd_bo_map(fd6_ctx->zero_desc_mem);
++      if (zero_desc)
++         memset(zero_desc, 0, 0x1000);
++   }
++
++   /* HackiOS: one UBO's worth of zeros (PIPE_CAP max constant buffer size), see fd6_emit_ubos */
++   fd6_ctx->zero_ubo_mem =
++      fd_bo_new(screen->dev, FD6_ZERO_UBO_SIZE, FD_BO_GPUREADONLY, "zero_ubo");
++   if (fd6_ctx->zero_ubo_mem) {
++      fd_context_add_private_bo(&fd6_ctx->base, fd6_ctx->zero_ubo_mem);
++      void *zero_ubo = fd_bo_map(fd6_ctx->zero_ubo_mem);
++      if (zero_ubo)
++         memset(zero_ubo, 0, FD6_ZERO_UBO_SIZE);
++   }
++
+    fd_context_setup_common_vbos(&fd6_ctx->base);
+ 
+    fd6_blitter_init<CHIP>(pctx);

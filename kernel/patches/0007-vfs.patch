@@ -291,7 +291,7 @@ diff --git a/bsd/vfs/vfs_attrlist.c b/bsd/vfs/vfs_attrlist.c
 diff --git a/bsd/vfs/vfs_conf.c b/bsd/vfs/vfs_conf.c
 --- a/bsd/vfs/vfs_conf.c
 +++ b/bsd/vfs/vfs_conf.c
-@@ -103,13 +103,24 @@ extern  struct vfsops mockfs_vfsops;
+@@ -103,16 +103,31 @@ extern  struct vfsops mockfs_vfsops;
  extern  int mockfs_mountroot(mount_t, vnode_t, vfs_context_t);
  #endif /* MOCKFS */
  
@@ -312,11 +312,19 @@ diff --git a/bsd/vfs/vfs_conf.c b/bsd/vfs/vfs_conf.c
  	FT_BINDFS = 23,
 -	FT_MOCKFS  = 0x6D6F636B
 +	FT_MOCKFS  = 0x6D6F636B,
-+	FT_RAMFS   = 0x72616D66,
-+	FT_APFS    = 0x61706673
++	/*
++	 * The mount's f_fsid major is nblkdev + vfc_typenum (vfs_getnewfsid), so a
++	 * type number with bit 7 set makes st_dev negative; Swift checks st_dev >= 1.
++	 */
++	FT_APFS    = 24,
++	FT_RAMFS   = 25
  };
  
- int fstypenumstart = FT_BINDFS + 1;
+-int fstypenumstart = FT_BINDFS + 1;
++int fstypenumstart = FT_RAMFS + 1;
+ /*
+  * Set up the filesystem operations for vnodes.
+  */
 @@ -193,6 +204,55 @@ static struct vfstable vfstbllist[] = {
  	},
  #endif /* BINDFS */

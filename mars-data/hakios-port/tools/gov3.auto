@@ -1,0 +1,30 @@
+wait 3
+battery 20
+shot gov3-home
+cmd sysctl kern.hakios.policy0_mhz sysctl kern.hakios.policy4_mhz sysctl kern.hakios.policy7_mhz
+cmd sysctl kern.hakios.gpu_speed_mhz sysctl kern.hakios.gpu_busy_permille sysctl kern.hakios.gpu_speed_changes
+cmd sysctl hw.thermal.battery_temp sysctl kern.hakios.battery_temperature_c sysctl kern.hakios.battery_current_ma
+cmd open com.apple.Maps
+wait 8
+cmd zigzag 0.5 0.3 0.7 2000 10
+cmd sysctl kern.hakios.gpu_speed_mhz sysctl kern.hakios.gpu_busy_permille sysctl kern.hakios.gpu_speed_changes
+cmd sysctl kern.hakios.policy0_mhz sysctl kern.hakios.policy4_mhz sysctl kern.hakios.policy7_mhz
+cmd sysctl kern.hakios.gpu_temp_c sysctl hw.thermal.cpu1_temp sysctl hw.thermal.battery_temp
+cmd zigzag 0.5 0.3 0.7 2000 10
+cmd sysctl kern.hakios.gpu_speed_mhz sysctl kern.hakios.gpu_busy_permille sysctl kern.hakios.gpu_speed_changes
+cmd sysctl kern.hakios.policy0_mhz sysctl kern.hakios.policy4_mhz sysctl kern.hakios.policy7_mhz
+cmd sysctl hw.thermal.clear 400
+cmd sysctl hw.thermal.trip 450
+wait 5
+cmd sysctl hw.thermal.trip sysctl hw.thermal.clear sysctl hw.thermal.step
+cmd sysctl hw.thermal.most sysctl hw.thermal.hottest sysctl kern.hakios.battery_current_ma
+cmd sysctl hw.thermal.trip 800
+cmd sysctl hw.thermal.clear 740
+wait 5
+cmd sysctl hw.thermal.step sysctl hw.thermal.trip sysctl hw.thermal.clear
+cmd kill Maps
+wait 30
+cmd sysctl kern.hakios.gpu_speed_mhz sysctl kern.hakios.policy0_mhz sysctl kern.hakios.policy4_mhz
+cmd sysctl kern.hakios.policy7_mhz sysctl kern.hakios.battery_current_ma sysctl hw.thermal.battery_temp
+shot gov3-after
+log gov3

@@ -68,12 +68,17 @@ struct Bindings {
     // texture slots holding the queue's null texture because the application bound nothing there (a draw's own doing,
     // CommandBuffer::draw): sampled as the null slot is, in whatever dimension and class the shader declares
     uint32_t nullMask = 0;
+    // dispatchThreads:threadsPerThreadgroup: (Metal's non-uniform grid): the threads asked for per axis, at most
+    // groups[i] * local[i]. The dispatch launches the groups the caller rounded up to, and the kernels the AIR front
+    // end builds mask the threads of each last group past this count (air_to_nir.c: guard_compute_grid, through the
+    // driver params' work_dim word); zero per axis: the grid is whole groups and every thread is active
+    uint32_t grid[3] = {0, 0, 0};
 };
 
 namespace compute {
 
 constexpr uint32_t kMaxLocalThreads = 1024;     // the hardware's threadgroup limit, and the NDRANGE fields' (10 bits)
-constexpr uint32_t kMaxSharedBytes = 32 * 1024; // threadgroup memory a group can have (freedreno_devices.py: the A635's cs_shared_mem_size)
+constexpr uint32_t kMaxSharedBytes = 32 * 1024; // threadgroup memory a group can have (freedreno_devices.py GPUId(660): cs_shared_mem_size)
 // What a dispatch owns in GPU memory besides the program, one 16 KiB page on the phone whatever the size (gpu.cpp rounds
 // to it): the IBO descriptors (64 bytes each; NIBO is 7 bits and SSBO slots go up to Metal's 31 buffers plus 16 images),
 // the texture table (TEX_CONST, 64 bytes each, 64-aligned: SP_CS_TEX_CONST's alignment), the sampler table (TEX_SAMP,

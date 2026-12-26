@@ -203,7 +203,20 @@ print_constant(struct printer *p, const struct air_constant *c)
          fputs("<int constant of a non-int type>", fp);
       break;
    case AIR_CONST_FLOAT:
-      print_float(p, t, c->u);
+      if (t->kind == AIR_TYPE_VECTOR) {
+         /* a float vector splat: one FLOAT record of the vector type */
+         fputc('<', fp);
+         for (unsigned i = 0; i < t->count; i++) {
+            if (i)
+               fputs(", ", fp);
+            print_type(p, t->elem);
+            fputc(' ', fp);
+            print_float(p, t->elem, c->u);
+         }
+         fputc('>', fp);
+      } else {
+         print_float(p, t, c->u);
+      }
       break;
    case AIR_CONST_NULL:
       /* a scalar zero prints as a zero of its type; only aggregates get

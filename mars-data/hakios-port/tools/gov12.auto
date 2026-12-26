@@ -1,0 +1,11 @@
+wait 5
+battery 20
+cmd sysctl kern.hakios.battery_current_ma sysctl hw.backlight.level sysctl kern.hakios.policy4_mhz
+wait 30
+cmd sysctl kern.hakios.battery_current_ma sysctl hw.thermal.cpu1_temp sysctl kern.hakios.policy4_mhz
+cmd sysctl kern.hakios.policy7_mhz sysctl kern.hakios.policy0_mhz sysctl kern.hakios.gpu_speed_mhz
+wait 30
+cmd sysctl kern.hakios.battery_current_ma sysctl hw.thermal.cpu1_temp sysctl kern.hakios.policy4_mhz
+cmd sysctl kern.hakios.policy7_mhz sysctl kern.hakios.policy0_mhz sysctl kern.hakios.gpu_speed_mhz
+shot gov12-idle
+log gov12

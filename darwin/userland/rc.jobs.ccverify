@@ -1,0 +1,11 @@
+# ccverify: persistent data volume with the subtype + host-buffer fixes; home, Control Center, Settings
+/hakios/bin/oslog --boot &
+/hakios/bin/rwtouch wait 50 swipe 0.5 0.985 0.5 0.3 200 wait 5 tap 0.678 0.382
+/hakios/bin/rwtouch wait 30
+echo ccv-home
+/hakios/bin/rwtouch swipe 0.92 0.01 0.92 0.45 250 wait 8
+echo ccv-cc
+/hakios/bin/rwtouch swipe 0.5 0.5 0.5 0.99 200 wait 3
+/hakios/bin/rwtouch open com.apple.Preferences wait 15
+echo ccv-settings
+/hakios/bin/rwtouch wait 3000

@@ -819,6 +819,7 @@ extern void IOHIDEventSetIntegerValue(IOHIDEventRef event, uint32_t field, CFInd
 #define DIGITIZER_RANGE                 0x1     /* event mask: what has changed */
 #define DIGITIZER_TOUCH                 0x2
 #define DIGITIZER_POSITION              0x4
+#define DIGITIZER_IDENTITY              0x20    /* a contact path started or ended */
 #define DIGITIZER_FROM_EDGE_TIP         0x800   /* not a change: this finger came in over an edge of the screen */
 #define FIELD_IS_BUILT_IN               0x4
 #define FIELD_DIGITIZER_DISPLAY_INTEGRATED 0xb0019
@@ -1550,36 +1551,57 @@ ssc_motion_start_f(void *client)
 static void
 send_touch(IOHIDServiceClientRef screen, const struct hakios_touch *t)
 {
-	uint32_t change = t->type == HAKIOS_TOUCH_MOVE ? DIGITIZER_POSITION : DIGITIZER_RANGE | DIGITIZER_TOUCH;
+	uint32_t type = t->type;
+	unsigned f = t->finger;
+	bool was_active, was_edge;
+	uint32_t change, hand_change;
 	IOHIDEventRef hand, finger;
 	bool any = false;
-	unsigned f = t->finger;
 
-	if (f >= MAX_FINGERS || (t->type != HAKIOS_TOUCH_DOWN && !fingers[f].touching)) {
+	if (f >= MAX_FINGERS) {
 		return;
 	}
-	fingers[f].touching = t->type != HAKIOS_TOUCH_UP;
+	was_active = fingers[f].touching;
+	was_edge = fingers[f].edge;
+	if (!was_active) {
+		if (type == HAKIOS_TOUCH_MOVE) {
+			type = HAKIOS_TOUCH_DOWN;       /* (the first sample of a contact can arrive as a move) */
+		} else if (type != HAKIOS_TOUCH_DOWN) {
+			return;
+		}
+	}
+	change = type == HAKIOS_TOUCH_MOVE ? DIGITIZER_POSITION : DIGITIZER_RANGE | DIGITIZER_TOUCH;
 	fingers[f].x = t->x / 65535.0;
 	fingers[f].y = t->y / 65535.0;
-	if (t->type == HAKIOS_TOUCH_DOWN) {
+	if (type == HAKIOS_TOUCH_UP) {
+		fingers[f].touching = false;
+	} else if (type == HAKIOS_TOUCH_DOWN) {
+		fingers[f].touching = true;
 		fingers[f].edge = fingers[f].x < EDGE_SIDE || fingers[f].x > 1 - EDGE_SIDE || fingers[f].y < EDGE_TOP ||
 		    fingers[f].y > 1 - EDGE_BOTTOM;
+		was_edge = fingers[f].edge;
 	}
 	for (unsigned i = 0; i < MAX_FINGERS; i++) {
 		any |= fingers[i].touching;
 	}
-
-	hand = IOHIDEventCreateDigitizerEvent(NULL, t->time, DIGITIZER_HAND, 0, 0, change & ~DIGITIZER_RANGE, 0, fingers[f].x,
+	hand_change = change;
+	if (type != HAKIOS_TOUCH_MOVE) {
+		hand_change |= DIGITIZER_IDENTITY;
+	}
+	hand = IOHIDEventCreateDigitizerEvent(NULL, t->time, DIGITIZER_HAND, 0, 0, hand_change, 0, fingers[f].x,
 	    fingers[f].y, 0, 0, 0, 0, any, any, 0);
 	IOHIDEventSetIntegerValue(hand, FIELD_DIGITIZER_DISPLAY_INTEGRATED, 1);
 	IOHIDEventSetIntegerValue(hand, FIELD_IS_BUILT_IN, 1);
 	for (unsigned i = 0; i < MAX_FINGERS; i++) {
-		if (!fingers[i].touching && i != f) {
+		bool touching = fingers[i].touching;
+		bool edge = i == f ? was_edge : fingers[i].edge;
+
+		if (!touching && i != f) {
 			continue;
 		}
 		finger = IOHIDEventCreateDigitizerFingerEvent(NULL, t->time, i + 1, i + 2,
-		    (i == f ? change : 0) | (fingers[i].edge ? DIGITIZER_FROM_EDGE_TIP : 0), fingers[i].x, fingers[i].y, 0,
-		    fingers[i].touching ? 1.0 : 0.0, 0, fingers[i].touching, fingers[i].touching, 0);
+		    (i == f ? change : 0) | (edge ? DIGITIZER_FROM_EDGE_TIP : 0), fingers[i].x, fingers[i].y, 0,
+		    touching ? 1.0 : 0.0, 0, touching, touching, 0);
 		IOHIDEventSetIntegerValue(finger, FIELD_DIGITIZER_DISPLAY_INTEGRATED, 1);
 		IOHIDEventAppendEvent(hand, finger, 0);
 		CFRelease(finger);
@@ -2117,26 +2139,39 @@ input_thread(__unused void *arg)
 				if (buttons != NULL) {
 					send_button(buttons, &t);
 				}
-			} else if (t.type == HAKIOS_TOUCH_DOWN && (touch_mode & 0xff) == TOUCH_MODE_WAKE && buttons != NULL) {
-				/*
-				 * The display is off and a tap is to wake it. The lock button is what wakes it here:
-				 * press it for the finger, and keep the rest of this touch to ourselves.
-				 */
-				struct hakios_touch press = { .time = t.time, .type = HAKIOS_BUTTON_DOWN, .finger = HAKIOS_BUTTON_LOCK };
-
-				send_button(buttons, &press);
-				press.type = HAKIOS_BUTTON_UP;
-				send_button(buttons, &press);
-				waking |= 1u << (t.finger & 31);
-			} else if (waking & (1u << (t.finger & 31))) {
-				if (t.type == HAKIOS_TOUCH_UP) {
-					waking &= ~(1u << (t.finger & 31));
-				}
 			} else {
-				send_touch(screen, &t);
-				if (touch_latency) {
-					say("tl: i %u posted %llu read %llu sent %llu (%u of %u read, %u moves skipped so far)\n", t.type,
-					    micros(t.time), micros(read_at), micros(mach_absolute_time()), k + 1, n, skipped_moves);
+				int mode_low = touch_mode & 0xff;
+
+				if (mode_low == TOUCH_MODE_WAKE || mode_low == TOUCH_MODE_OFF) {
+					/*
+					 * The display is off: no touch reaches the screen. A tap is to wake it; the lock button
+					 * is what wakes it here, pressed for the finger, and the rest of that touch is kept.
+					 */
+					for (unsigned i = 0; i < MAX_FINGERS; i++) {
+						fingers[i].touching = false;
+					}
+					if (mode_low == TOUCH_MODE_WAKE && t.type == HAKIOS_TOUCH_DOWN && buttons != NULL) {
+						struct hakios_touch press = { .time = t.time, .type = HAKIOS_BUTTON_DOWN,
+						    .finger = HAKIOS_BUTTON_LOCK };
+
+						send_button(buttons, &press);
+						press.type = HAKIOS_BUTTON_UP;
+						send_button(buttons, &press);
+						waking |= 1u << (t.finger & 31);
+					} else if (t.type == HAKIOS_TOUCH_UP) {
+						waking &= ~(1u << (t.finger & 31));
+					}
+				} else if (waking & (1u << (t.finger & 31))) {
+					if (t.type == HAKIOS_TOUCH_UP) {
+						waking &= ~(1u << (t.finger & 31));
+					}
+				} else {
+					send_touch(screen, &t);
+					if (touch_latency) {
+						say("tl: i %u finger %u posted %llu read %llu sent %llu (%u of %u read, %u moves skipped so far)\n",
+						    t.type, t.finger, micros(t.time), micros(read_at), micros(mach_absolute_time()),
+						    k + 1, n, skipped_moves);
+					}
 				}
 			}
 		}

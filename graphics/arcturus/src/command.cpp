@@ -82,6 +82,18 @@ std::shared_ptr<Buffer> newBuffer(Gpu& gpu, uint64_t length, std::string* why, b
     return addressed(new Buffer(std::move(bo), length));
 }
 
+std::shared_ptr<Buffer> newHostBuffer(Gpu& gpu, void* address, uint64_t length, std::string* why) {
+    int error = 0;
+    std::unique_ptr<Bo> bo = gpu.newHostBo(uint64_t(uintptr_t(address)), length, 0, &error);
+    if (bo == nullptr) {
+        *why = "the driver gave no buffer over the caller's memory of " + std::to_string(length) + " bytes: " + strerror(error);
+        return nullptr;
+    }
+    gBuffersMade++;
+    gBytesMade += length;
+    return addressed(new Buffer(std::move(bo), length));
+}
+
 namespace {
 // One slab is 32 draw tables. Pieces are cut at 256 bytes, which is more than anything in them wants (128 for a
 // program's preload and the border colour, 64 for a texture descriptor), and a piece of a page or more starts on a
@@ -542,6 +554,7 @@ std::vector<CommandBuffer::PassTime> CommandBuffer::passTimes() const {
     const auto* t = static_cast<const uint64_t*>(profileStamps_->contents());
     for (size_t i = 0; i < out.size(); i++) {
         out[i].us = t[2 * i + 1] > t[2 * i] ? double(t[2 * i + 1] - t[2 * i]) / 19.2 : 0.0;
+        out[i].atUs = double(t[2 * i]) / 19.2;
     }
     return out;
 }
@@ -804,8 +817,8 @@ std::shared_ptr<Texture> CommandQueue::nullTexture(std::string* why) {
 }
 
 namespace {
-// the A635's SP cores and fibers an SP (freedreno_devices.py, the 7c+ Gen 3 entry: num_ccu 2, fibers_per_sp 128 * 2 * 16)
-constexpr uint32_t kSpCores = 2;
+// the A660's SP cores and fibers an SP (freedreno_devices.py GPUId(660): num_ccu 3, fibers_per_sp 128 * 2 * 16)
+constexpr uint32_t kSpCores = 3;
 constexpr uint32_t kFibersPerSp = 128 * 2 * 16;
 }  // namespace
 

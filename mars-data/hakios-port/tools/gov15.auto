@@ -1,0 +1,37 @@
+wait 5
+battery 20
+shot gov15-home
+cmd sysctl hw.thermal.cpu0_temp sysctl hw.thermal.cpu1_temp sysctl hw.thermal.cpu2_temp sysctl hw.thermal.gpu_temp sysctl hw.thermal.gpu_temp0 sysctl hw.thermal.gpu_temp1 sysctl hw.thermal.battery_temp sysctl kern.hakios.battery_temperature_c
+cmd sysctl kern.hakios.policy0_rows sysctl kern.hakios.policy0_min_mhz sysctl kern.hakios.policy0_max_mhz sysctl kern.hakios.policy0_cores sysctl kern.hakios.policy4_rows sysctl kern.hakios.policy4_min_mhz sysctl kern.hakios.policy4_max_mhz sysctl kern.hakios.policy4_cores sysctl kern.hakios.policy7_rows sysctl kern.hakios.policy7_min_mhz sysctl kern.hakios.policy7_max_mhz sysctl kern.hakios.policy7_cores
+cmd sysctl kern.hakios.gpu_speed_mhz sysctl kern.hakios.gpu_speed_changes sysctl kern.hakios.gpu_busy_permille sysctl kern.hakios.gpu_thermal_limit_mhz
+cmd sysctl kern.hakios.battery_current_ma sysctl kern.hakios.battery_charging sysctl kern.hakios.battery_soc sysctl hw.backlight.level
+wait 10
+cmd sysctl kern.hakios.battery_current_ma sysctl kern.hakios.gpu_speed_mhz sysctl kern.hakios.policy0_mhz sysctl kern.hakios.policy4_mhz sysctl kern.hakios.policy7_mhz
+shot gov15-idle
+cmd open com.apple.Maps
+wait 8
+cmd swipe 0.5 0.7 0.5 0.3 200
+cmd swipe 0.3 0.5 0.7 0.5 200
+cmd swipe 0.5 0.3 0.5 0.7 200
+cmd sysctl kern.hakios.gpu_speed_mhz sysctl kern.hakios.gpu_busy_permille sysctl kern.hakios.gpu_speed_changes
+cmd swipe 0.7 0.5 0.3 0.5 200
+cmd swipe 0.5 0.7 0.5 0.3 200
+cmd pinch 0.5 0.5 0.1 0.3 300
+cmd sysctl kern.hakios.gpu_speed_mhz sysctl kern.hakios.gpu_busy_permille sysctl kern.hakios.gpu_speed_changes
+cmd swipe 0.2 0.5 0.8 0.5 150
+cmd swipe 0.8 0.5 0.2 0.5 150
+cmd swipe 0.5 0.2 0.5 0.8 150
+cmd sysctl kern.hakios.gpu_speed_mhz sysctl kern.hakios.gpu_busy_permille sysctl kern.hakios.gpu_speed_changes
+shot gov15-maps
+wait 10
+cmd sysctl kern.hakios.gpu_speed_mhz sysctl kern.hakios.gpu_speed_changes sysctl kern.hakios.gpu_temp_c sysctl hw.thermal.cpu1_temp sysctl kern.hakios.battery_current_ma
+cmd button home
+cmd button lock 100
+wait 60
+cmd sysctl kern.hakios.battery_current_ma sysctl hw.thermal.cpu0_temp sysctl hw.thermal.cpu1_temp sysctl hw.thermal.cpu2_temp sysctl hw.thermal.gpu_temp sysctl hw.thermal.battery_temp sysctl kern.hakios.gpu_speed_mhz sysctl hw.backlight.level
+wait 60
+cmd sysctl kern.hakios.battery_current_ma sysctl hw.thermal.cpu0_temp sysctl hw.thermal.cpu1_temp sysctl hw.thermal.cpu2_temp sysctl hw.thermal.gpu_temp sysctl hw.thermal.battery_temp sysctl kern.hakios.gpu_speed_mhz sysctl hw.backlight.level
+cmd button lock 100
+wait 5
+cmd sysctl hw.backlight.level sysctl kern.hakios.battery_current_ma sysctl kern.hakios.battery_soc
+log gov15

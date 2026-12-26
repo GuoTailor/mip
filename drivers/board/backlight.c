@@ -369,11 +369,12 @@ int_clear(uint32_t bits)
 static bool found_known, found_cmd_mode;
 static uint32_t found_dma_control;
 
+/* A command's words in the DSI controller's command FIFO, `length` bytes to send; low_power: on the LP clock lane
+ * (the panel's init and timing-switch commands are LP commands). `what` names it in a message. */
 static bool
-dcs_send(uint32_t raw)
+dsi_send_words(const uint32_t * words, unsigned n, uint32_t length, bool low_power, const char * what)
 {
-	uint32_t words[4], length = 0, control, dma_control;
-	unsigned n = bl_dcs_brightness_words(raw, profile.bytes, profile.little_endian, 0, words, &length);
+	uint32_t control, dma_control;
 	bool sent, error;
 	uint64_t began = now_us();
 
@@ -417,13 +418,14 @@ dcs_send(uint32_t raw)
 	wr(dsi + DSI_TPG_DMA_FIFO_RESET, 1);
 	delay(1);
 	wr(dsi + DSI_TPG_DMA_FIFO_RESET, 0);
-	/* the command into the FIFO, then the length, embedded mode, high speed, this controller alone, and go */
+	/* the command into the FIFO, then the length, embedded mode, this controller alone, and go */
 	wr(dsi + DSI_TEST_PATTERN_GEN_CTRL, TPG_CMD_DMA_FIFO);
 	for (unsigned i = 0; i < n; i++) {
 		wr(dsi + DSI_TEST_PATTERN_GEN_CMD_DMA_INIT_VAL, words[i]);
 	}
 	dma_control = found_dma_control;
-	wr(dsi + DSI_COMMAND_MODE_DMA_CTRL, (dma_control & ~(DMA_CTRL_BROADCAST | DMA_CTRL_LOW_POWER)) | DMA_CTRL_EMBEDDED);
+	wr(dsi + DSI_COMMAND_MODE_DMA_CTRL, (dma_control & ~(DMA_CTRL_BROADCAST | DMA_CTRL_LOW_POWER)) | DMA_CTRL_EMBEDDED |
+	    (low_power ? DMA_CTRL_LOW_POWER : 0));
 	wr(dsi + DSI_DMA_CMD_LENGTH, length);
 	wr(dsi + DSI_CMD_MODE_DMA_SW_TRIGGER, 1);
 	sent = int_wait(INT_CMD_DMA_DONE, 20000);
@@ -440,7 +442,7 @@ dcs_send(uint32_t raw)
 	if (!sent) {
 		/* (one may be lost to a moment's trouble; more in a row and the controller is not listening) */
 		broken = broken || ++unsent >= DCS_UNSENT_MAX;
-		say("backlight: dcs: brightness %u NOT SENT in 20 ms (int %#x, status %#x)%s\n", raw, rd(dsi + DSI_INT_CTRL),
+		say("backlight: dcs: %s NOT SENT in 20 ms (int %#x, status %#x)%s\n", what, rd(dsi + DSI_INT_CTRL),
 		    rd(dsi + DSI_STATUS), broken ? ": no more commands this run" : "");
 		return false;
 	}
@@ -448,11 +450,113 @@ dcs_send(uint32_t raw)
 	/* said once, not again for every command after it while the controller keeps saying it */
 	error = (rd(dsi + DSI_INT_CTRL) & INT_ERROR) != 0;
 	if (error && !error_said) {
-		say("backlight: dcs: the controller reports an error after brightness %u (int %#x)\n", raw, rd(dsi + DSI_INT_CTRL));
+		say("backlight: dcs: the controller reports an error after %s (int %#x)\n", what, rd(dsi + DSI_INT_CTRL));
 	}
 	error_said = error;
 	(void)began;
 	return true;
+}
+
+static bool
+dcs_send(uint32_t raw)
+{
+	uint32_t words[4], length = 0;
+	unsigned n = bl_dcs_brightness_words(raw, profile.bytes, profile.little_endian, 0, words, &length);
+	char what[24];
+
+	snprintf(what, sizeof(what), "brightness %u", raw);
+	return n != 0 && dsi_send_words(words, n, length, false, what);
+}
+
+/*
+ * The panel's own timing switch: the vendor's qcom,mdss-dsi-timing-switch-command of the 120 Hz timing -- a DCS short
+ * write of 0x60 (0x08: 120 Hz; 0x00: 60 Hz), then the panel's vendor page dance (0xb0 0x55, 0xd1 = the mode's second
+ * byte, 0xf7 0x07). A command-mode panel keeps refreshing at the rate this sets; firmware leaves it at 60 Hz (the
+ * interface's frame counter counts 60.4 a second), and the interface's flush of a new frame takes that long.
+ */
+static bool
+dsi_timing_switch(uint8_t mode60, uint8_t d1)
+{
+	static const struct { uint8_t dtype, len, data[3]; } seq[] = {
+		{ DSI_DT_DCS_SHORT_WRITE_1, 2, { 0x60, 0 } },
+		{ DSI_DT_DCS_LONG_WRITE, 3, { 0xf0, 0x5a, 0x5a } },
+		{ DSI_DT_DCS_LONG_WRITE, 3, { 0xfc, 0x5a, 0x5a } },
+		{ DSI_DT_DCS_SHORT_WRITE_1, 2, { 0xb0, 0x55 } },
+		{ DSI_DT_DCS_SHORT_WRITE_1, 2, { 0xd1, 0 } },
+		{ DSI_DT_DCS_SHORT_WRITE_1, 2, { 0xf7, 0x07 } },
+		{ DSI_DT_DCS_LONG_WRITE, 3, { 0xfc, 0xa5, 0xa5 } },
+		{ DSI_DT_DCS_LONG_WRITE, 3, { 0xf0, 0xa5, 0xa5 } },
+	};
+
+	for (unsigned i = 0; i < sizeof(seq) / sizeof(seq[0]); i++) {
+		uint8_t b[16];
+		uint32_t words[4];
+		unsigned bytes, n, at;
+
+		bzero(b, sizeof(b));
+		if (seq[i].dtype == DSI_DT_DCS_SHORT_WRITE_1) {
+			b[0] = seq[i].data[0];
+			b[1] = seq[i].data[0] == 0x60 ? mode60 : seq[i].data[0] == 0xd1 ? d1 : seq[i].data[1];
+			b[2] = seq[i].dtype;
+			b[3] = DSI_CMD_LAST;
+			bytes = 4;
+		} else {
+			b[0] = seq[i].len;
+			b[1] = 0;
+			b[2] = seq[i].dtype;
+			b[3] = DSI_CMD_LAST | DSI_CMD_LONG;
+			memcpy(&b[4], seq[i].data, seq[i].len);
+			bytes = 4 + ((seq[i].len + 3) & ~3u);
+			for (unsigned p = 4 + seq[i].len; p < bytes; p++) {
+				b[p] = 0xff;
+			}
+		}
+		n = bytes / 4;
+		for (unsigned w = 0; w < n; w++) {
+			words[w] = (uint32_t) b[4 * w] | (uint32_t) b[4 * w + 1] << 8 | (uint32_t) b[4 * w + 2] << 16 |
+			    (uint32_t) b[4 * w + 3] << 24;
+		}
+		at = n;
+		if (n & 1) {
+			words[n++] = 0;         /* ("the hardware requires an even number of words") */
+		}
+		if (!dsi_send_words(words, n, bytes, true, "timing switch")) {
+			return false;
+		}
+		delay(2000);
+	}
+	delay(20000);
+	return true;
+}
+
+/*
+ * Put the command-mode panel at HZ (60, 90 or 120): the framebuffer driver asks once the display is up (boot-arg
+ * fb_hz), so that the panel's refresh -- the window server's vsync and the rate flushes of new frames take -- is the
+ * one the interface is told (fb_hz). True when the panel's controller took the commands.
+ */
+bool
+hakios_panel_set_refresh(uint32_t hz)
+{
+	bool ok;
+
+	if (!chosen) {
+		bl_choose();
+	}
+	if (profile.dsi == 0 || profile.dispcc == 0 || profile.gcc == 0 || profile.video_mode) {
+		return false;
+	}
+	if (dsi == 0 || gcc == 0 || dispcc == 0) {
+		gcc = ml_io_map(profile.gcc, 0x80000);
+		dispcc = ml_io_map(profile.dispcc, 0x4000);
+		dsi = ml_io_map(profile.dsi, DSI_SIZE);
+	}
+	if (dsi == 0 || !dsi_reachable(true)) {
+		say("panel: the DSI controller at %#x is not there to switch the refresh\n", profile.dsi);
+		return false;
+	}
+	ok = hz == 90 ? dsi_timing_switch(0x08, 0x53) : hz == 60 ? dsi_timing_switch(0x00, 0x0e) : dsi_timing_switch(0x08, 0x0e);
+	say("panel: the timing switch to %u Hz: %s\n", hz, ok ? "sent" : "NOT SENT");
+	return ok;
 }
 
 /* ---- the light, followed ------------------------------------------------------------------------- */

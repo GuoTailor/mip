@@ -1,0 +1,4 @@
+# diag: unlock, dismiss alert, pull Control Center down from the top right, hold, screenshot at marker
+/hakios/bin/rwtouch wait 45 swipe 0.5 0.985 0.5 0.3 200 wait 5 tap 0.678 0.382 wait 20
+/hakios/bin/rwtouch swipe 0.92 0.01 0.92 0.45 250 wait 5
+echo cc-open

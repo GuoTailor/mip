@@ -41,6 +41,7 @@
 #include <kern/clock.h>
 #include <mach/mach_time.h>
 #include <mach/vm_param.h>
+#include <mach/vm_statistics.h>
 extern "C" void flush_dcache64(addr64_t addr, unsigned count, int phys);
 #include <sys/systm.h>
 #include <sys/proc.h>
@@ -65,7 +66,8 @@ bool hakios_gpu_map(uint64_t address, uint64_t phys, bool read_only);
 void hakios_gpu_mapped(void);
 bool hakios_gpu_unmap(uint64_t address, uint64_t size);
 void hakios_gpu_to_memory(void * start, uint64_t size);
-uint32_t hakios_gpu_submit(const uint64_t * addresses, const uint32_t * words, uint32_t count);
+uint32_t hakios_gpu_submit(const uint64_t * addresses, const uint32_t * words, uint32_t count,
+    void (*before_send)(uint32_t fence, void *arg), void *arg);
 extern uint32_t gpu_log;
 bool hakios_gpu_done(uint32_t fence);
 uint32_t hakios_gpu_last(void);
@@ -449,12 +451,16 @@ gpuWaitList(const uint32_t * fences, unsigned count, uint64_t milliseconds)
 bool
 MiniIOSurfaceDrawn(MiniIOSurface * surface, uint64_t milliseconds)
 {
-	uint32_t fence = surface->drawn;
 	bool done = true;
 
-	if (fence != 0 && gGPULock != NULL) {
+	if (gGPULock != NULL) {
+		uint32_t fence;
+
 		IOLockLock(gGPULock);
-		done = !hakios_gpu_ready() || gpuWait(fence, milliseconds);
+		fence = surface->drawn;         /* (under the lock: a submission marking it is held out by shownReading) */
+		if (fence != 0) {
+			done = !hakios_gpu_ready() || gpuWait(fence, milliseconds);
+		}
 		IOLockUnlock(gGPULock);
 	}
 	return done;
@@ -685,14 +691,38 @@ extern "C" void thread_deallocate(thread_t thread);
 
 extern "C" uint64_t hakios_gpu_trim_all(void);
 
+/*
+ * The buffer belongs to the program that asked for it, counted in its footprint under the graphics
+ * ledger tag, as XNU accounts IOKit graphics memory. Purgeable only because the ownership call takes
+ * no other IOKit memory entry; it stays non-volatile and wired from prepare() until its release.
+ */
+static void
+gpuOwnMemory(IOBufferMemoryDescriptor * memory, task_t owner, const char * which)
+{
+	static uint32_t said;
+	IOReturn owned;
+
+	if (memory == NULL || owner == TASK_NULL) {
+		return;
+	}
+	owned = memory->setOwnership(owner, kIOMemoryLedgerTagGraphics, VM_LEDGER_FLAG_FROM_KERNEL);
+	if (owned != kIOReturnSuccess && said++ < 4) {
+		IOLog("HakiosGPU: %s stays its maker's purgeable memory, not its graphics memory: %#x\n", which, owned);
+	}
+}
+
 static IOBufferMemoryDescriptor *
-gpuMakeMemory(uint64_t size)
+gpuMakeMemory(uint64_t size, task_t owner)
 {
 	IOBufferMemoryDescriptor * memory = NULL;
 
 	for (int attempt = 0; attempt < 2; attempt++) {
-		memory = IOBufferMemoryDescriptor::inTaskWithOptions(NULL, kIODirectionInOut |
-		    kIOMemoryPageable | (gGPUCached ? 0 : kIOMapWriteCombineCache), (vm_size_t) size, PAGE_SIZE);
+		memory = IOBufferMemoryDescriptor::inTaskWithOptions(TASK_NULL, kIODirectionInOut |
+		    kIOMemoryPageable | kIOMemoryPurgeable | (gGPUCached ? 0 : kIOMapWriteCombineCache),
+		    (vm_size_t) size, PAGE_SIZE);
+		if (memory != NULL) {
+			gpuOwnMemory(memory, owner, "a buffer");
+		}
 		if (memory != NULL && memory->prepare() != kIOReturnSuccess) {
 			memory->release();
 			memory = NULL;
@@ -817,7 +847,7 @@ spareThread(void * parameter __unused, wait_result_t result __unused)
 		gSpareBytes += size;
 		IOLockUnlock(gGPULock);
 
-		IOBufferMemoryDescriptor * memory = gpuMakeMemory(size);
+		IOBufferMemoryDescriptor * memory = gpuMakeMemory(size, TASK_NULL);
 		uint64_t address = 0;
 		bool mapped = memory != NULL;
 
@@ -914,6 +944,12 @@ class HakiosGPUUserClient : public IOUserClient
 	IOReturn surfaceBuffer(struct hakios_surface * request);
 	IOReturn clientSurfaceBuffer(MiniIOSurface * s, struct hakios_surface * request, uint64_t began);
 	IOReturn gemInfo(struct msm_gem_info * request);
+	struct submit_marks {
+		HakiosGPUUserClient * self;
+		struct msm_gem_submit_bo * bos;
+		uint32_t nr_bos;
+	};
+	static void markDrawnBeforeSend(uint32_t fence, void * arg);
 	IOReturn submit(struct msm_gem_submit * request);
 	IOReturn show(const struct hakios_show * request);
 
@@ -1613,6 +1649,7 @@ HakiosGPUUserClient::gemNew(struct msm_gem_new * request)
 			if (fBuffers[h].memory == NULL) {
 				b = &fBuffers[h];
 				bzero(b, sizeof(*b));
+				gpuOwnMemory(s->memory, fTask, "a spare buffer");
 				b->memory = s->memory;
 				b->kernel = NULL;
 				b->address = s->address;
@@ -1634,7 +1671,7 @@ HakiosGPUUserClient::gemNew(struct msm_gem_new * request)
 		break;
 	}
 	IOLockUnlock(gGPULock);
-	memory = gpuMakeMemory(size);
+	memory = gpuMakeMemory(size, fTask);
 	if (memory == NULL) {
 		/* Why: the same size from the kernel's shared data range directly, for its error */
 		static uint32_t asked;
@@ -1685,32 +1722,65 @@ HakiosGPUUserClient::hostBuffer(struct hakios_host * request)
 	    size > GPU_BUFFER_MAX || end <= start) {
 		return kIOReturnBadArgument;
 	}
-	memory = IOMemoryDescriptor::withAddressRange(start, end - start, kIODirectionInOut, fTask);
-	if (memory == NULL) {
-		return kIOReturnNoMemory;
+	/*
+	 * (pages the client may only read -- a file mapped read-only, a dyld cache image -- take the
+	 * descriptor in the read-only direction, as userBuffer does: the GPU reads them only and the
+	 * buffer is marked so; asking for a writable hold of such pages failed, and backboardd's
+	 * no-copy buffers of its images came back kIOReturnVMError)
+	 */
+	memory = NULL;
+	ret = kIOReturnNoMemory;
+	for (int pass = 0; pass < 2 && ret != kIOReturnSuccess; pass++) {
+		memory = IOMemoryDescriptor::withAddressRange(start, end - start, pass == 0 ? kIODirectionInOut : kIODirectionOut, fTask);
+		if (memory == NULL) {
+			return kIOReturnNoMemory;
+		}
+		ret = memory->prepare();
+		if (ret != kIOReturnSuccess) {
+			memory->release();
+			memory = NULL;
+		} else if (pass == 1) {
+			request->flags |= MSM_BO_GPU_READONLY;
+		}
 	}
-	if ((ret = memory->prepare()) != kIOReturnSuccess) {
-		memory->release();
+	if (memory == NULL) {
 		return ret;
 	}
-	IOMemoryMap * map = memory->map(kIOMapAnywhere);       /* the kernel's view, to push the program's writes out of the cache */
-	if (map == NULL) {
-		memory->complete();
-		memory->release();
-		return kIOReturnVMError;
+	/*
+	 * (pages the client may only read have no writable mapping for the kernel to keep: map() of that hold
+	 * fails, and backboardd's no-copy buffers of its read-only images -- the window server's surfaces among
+	 * them -- came back kIOReturnVMError. Their contents are pushed out of the cache by their physical
+	 * addresses, as userBuffer's read-only pages are: no kernel view is kept, b->client does that at every
+	 * submission that names them)
+	 */
+	IOMemoryMap * map = NULL;
+	if (!(request->flags & MSM_BO_GPU_READONLY)) {
+		map = memory->map(kIOMapAnywhere);       /* the kernel's view, to push the program's writes out of the cache */
+		if (map == NULL) {
+			memory->complete();
+			memory->release();
+			return kIOReturnVMError;
+		}
 	}
 	IOLockLock(gGPULock);
 	b = newBuffer(memory, from, size, GPU_BUFFER_HOST | (request->flags & MSM_BO_GPU_READONLY), &request->handle);
 	if (b != NULL) {
 		b->memory = memory;
 		b->map = map;
-		b->kernel = (uint8_t *) map->getVirtualAddress() + from;
+		if (map != NULL) {
+			b->kernel = (uint8_t *) map->getVirtualAddress() + from;
+		} else {
+			b->kernel = NULL;
+			b->client = true;       /* (out of the cache by physical address: no kernel view to write through) */
+		}
 		b->flushSize = request->bytes;
 		b->seen = true;                 /* the program writes it whenever it likes: pushed out for every submission */
 	}
 	IOLockUnlock(gGPULock);
 	if (b == NULL) {
-		map->release();
+		if (map != NULL) {
+			map->release();
+		}
 		memory->complete();
 		memory->release();
 		return kIOReturnNoMemory;
@@ -2029,6 +2099,31 @@ HakiosGPUUserClient::gemInfo(struct msm_gem_info * request)
 	return ret;
 }
 
+/*
+ * Mark the surfaces this submission writes as drawn BEFORE the GPU is kicked (called from hakios_gpu_submit just
+ * before ring_send): once the ring's write pointer is written, the GPU can start writing the new frame at once, so a
+ * mark written afterwards leaves the display's driver reading an old "drawn" mark while the pixels are changing.
+ */
+void
+HakiosGPUUserClient::markDrawnBeforeSend(uint32_t fence, void * arg)
+{
+	struct submit_marks * m = (struct submit_marks *) arg;
+
+	if (fence == 0) {
+		return;
+	}
+	for (uint32_t i = 0; i < m->nr_bos; i++) {
+		struct gpu_buffer * b = m->self->buffer(m->bos[i].handle);
+		uint32_t flags = m->bos[i].flags;
+
+		if (b != NULL && b->surface != NULL && ((flags & (MSM_SUBMIT_BO_WRITE | GPU_SUBMIT_BO_TRACK)) != 0 ||
+		    (flags & (MSM_SUBMIT_BO_READ | MSM_SUBMIT_BO_WRITE)) == 0)) {
+			b->surface->drawn = fence;
+		}
+	}
+	__asm__ volatile ("dmb ish" ::: "memory");
+}
+
 IOReturn
 HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 {
@@ -2195,7 +2290,12 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 		IOLockUnlock(gGPULock);
 		goto out;
 	}
-	request->fence = hakios_gpu_submit(addresses, words, count);
+	struct submit_marks marks;
+
+	marks.self = this;
+	marks.bos = bos;
+	marks.nr_bos = request->nr_bos;
+	request->fence = hakios_gpu_submit(addresses, words, count, &HakiosGPUUserClient::markDrawnBeforeSend, &marks);
 	/*
 	 * The ring is full and the core is not reading it: it has stopped. With gpu_recover=1 it is
 	 * reset and given this submission again -- after a reset the ring is empty, so there is
@@ -2205,7 +2305,7 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 	if (request->fence == 0 && !gGPUReported) {
 		gpuStopped("the ring is full");
 		if (!gGPUReported) {
-			request->fence = hakios_gpu_submit(addresses, words, count);
+			request->fence = hakios_gpu_submit(addresses, words, count, &HakiosGPUUserClient::markDrawnBeforeSend, &marks);
 		}
 	}
 	gpuOwnerNote(request->fence, fPid);
@@ -2240,17 +2340,14 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 	 * only when there is none), and the panel showed a picture some frames old: a dismissed alert
 	 * back for one frame. freedreno names every buffer for reading and writing alike, and a buffer
 	 * with neither flag is taken as written, as before.
+	 * (The surface marks were set before the ring was sent, markDrawnBeforeSend(); here each
+	 * buffer's own fence is recorded.)
 	 */
 	for (uint32_t i = 0; request->fence != 0 && i < request->nr_bos; i++) {
 		struct gpu_buffer * b = buffer(bos[i].handle);
-		uint32_t flags = bos[i].flags;
 
 		if (b != NULL) {
 			b->fence = request->fence;
-			if (b->surface != NULL && ((flags & (MSM_SUBMIT_BO_WRITE | GPU_SUBMIT_BO_TRACK)) != 0 ||
-			    (flags & (MSM_SUBMIT_BO_READ | MSM_SUBMIT_BO_WRITE)) == 0)) {
-				b->surface->drawn = request->fence;
-			}
 		}
 	}
 	reap();
@@ -2311,7 +2408,7 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 
 			hakios_gpu_space(&used, &live, &largest, &holes, &most, &lost, &refused);
 			IOLog("HakiosGPU: addresses: %llu MB in %u buffers, longest run free %llu MB, %u holes "
-			    "(%u at most, of 1024), %llu KB lost, %u allocations refused\n", used >> 20, live,
+			    "(%u at most, of 4096), %llu KB lost, %u allocations refused\n", used >> 20, live,
 			    largest >> 20, holes, most, lost >> 10, refused);
 		}
 		bzero(&gGPUStat, sizeof(gGPUStat));

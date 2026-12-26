@@ -1,0 +1,36 @@
+--- /tmp/mesa-orig/mesa-26.2.5/src/gallium/drivers/freedreno/a6xx/fd6_resource.cc	2026-10-14 23:12:24
++++ mesa-26.2.5/src/gallium/drivers/freedreno/a6xx/fd6_resource.cc	2026-12-19 08:47:44
+@@ -281,6 +281,13 @@
+    struct fdl_explicit_layout l = {
+       .offset = handle->offset,
+       .pitch = handle->stride,
++      /* HackiOS: a texel for an image only sampled (the descriptor holds the
++       * pitch in bytes, in bits on a8xx), 64 bytes for a colour target, which
++       * fd_gmem_render_tiles renders in sysmem when the pitch is under 16 pixels. */
++      .min_pitch_align =
++         !(prsc->bind & (PIPE_BIND_RENDER_TARGET | PIPE_BIND_DEPTH_STENCIL | PIPE_BIND_SHADER_IMAGE))
++            ? util_format_get_blocksize(prsc->format)
++         : !(prsc->bind & (PIPE_BIND_DEPTH_STENCIL | PIPE_BIND_SHADER_IMAGE)) ? 64 : 0,
+    };
+ 
+    if (ubwc && !can_do_ubwc(prsc)) {
+@@ -299,6 +306,19 @@
+    }
+ 
+    if (rsc->layout.size > fd_bo_size(rsc->bo)) {
++      /* HackiOS: IOSurface allocates rows * pitch rounded to a page, and the
++       * layout pads the last level to a multiple of 4 rows (a 42-row icon
++       * surface of iconservicesagent needs 44). The rows themselves fit, so the
++       * import is taken and drawn in sysmem, which never reaches the padding.
++       */
++      uint64_t rows_end = (uint64_t)handle->offset + (uint64_t)rsc->layout.pitch0 *
++                          util_format_get_nblocksy(prsc->format, prsc->height0);
++      if (rsc->layout.tile_mode == TILE6_LINEAR && !rsc->layout.ubwc &&
++          prsc->last_level == 0 && prsc->array_size == 1 && prsc->depth0 == 1 &&
++          rows_end <= fd_bo_size(rsc->bo)) {
++         rsc->sysmem_only = true;
++         return true;
++      }
+       if (FD_DBG(LAYOUT))
+          mesa_loge("invalid size (%" PRIu64 " vs %u) for: %" PRSC_FMT, rsc->layout.size,
+                    fd_bo_size(rsc->bo), PRSC_ARGS(prsc));

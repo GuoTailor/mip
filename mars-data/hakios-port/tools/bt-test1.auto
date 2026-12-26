@@ -1,0 +1,13 @@
+wait-log 180 bt-uart: identification complete
+wait 25
+cmd sysctl kern.hakios.bt_trace 600
+cmd url prefs:root=Bluetooth
+wait 8
+shot bt1
+wait 8
+shot bt2
+wait 10
+cmd grep /private/var/tmp/oslog-boot.txt bluetoothd 15000000 80
+log bt
+battery 5
+stop

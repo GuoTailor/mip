@@ -215,9 +215,17 @@ in_memory(const void *table)
 #define get adreno_get
 #define set adreno_set
 #include "board/board.c"
+/* the kernel's map of its own pages (vm/pmap.h): every page the model is handed is one of the kernel's */
+typedef uint32_t ppnum_t;
+#define PAGE_SHIFT 14
+boolean_t pmap_valid_page(ppnum_t pn __unused) { return TRUE; }
 #include "board/adreno.c"
 #undef get
 #undef set
+
+/* the speed governor (board/adreno_gov.c) is not part of this register model */
+void hakios_adreno_gov_start(void) {}
+void hakios_adreno_gov_stop(void) {}
 
 static int failures;
 #define CHECK(cond, ...) do { if (!(cond)) { failures++; fprintf(stderr, "FAIL %s:%d: %s: ", __FILE__, __LINE__, #cond); \

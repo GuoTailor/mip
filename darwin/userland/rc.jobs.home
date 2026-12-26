@@ -1,0 +1,5 @@
+# home: unlock and hide the shader-hud, then stay in iOS on the home screen
+/hakios/bin/oslog --boot &
+/hakios/bin/rwtouch wait 50 swipe 0.5 0.985 0.5 0.3 200 wait 5 tap 0.678 0.382
+/hakios/bin/rwtouch wait 30 notify final-home wait 10
+/hakios/bin/rwtouch wait 600

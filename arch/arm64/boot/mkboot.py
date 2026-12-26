@@ -56,9 +56,20 @@ def uefi_board(name):
 
 
 def boot_image(kernel, header_version):
-    """An Android boot image, version 0, 1 or 2, of a kernel and the placeholder ramdisk."""
-    if header_version not in (0, 1, 2):
-        raise SystemExit(f'mkboot.py: boot image header version {header_version}: only 0, 1 and 2 are made here')
+    """An Android boot image, version 0, 1, 2 or 3, of a kernel and the placeholder ramdisk."""
+    if header_version not in (0, 1, 2, 3):
+        raise SystemExit(f'mkboot.py: boot image header version {header_version}: only 0, 1, 2 and 3 are made here')
+
+    def page(data, size=PAGE):
+        return data + b'\0' * (-len(data) % size)
+
+    if header_version == 3:
+        # boot_img_hdr_v3 (system/tools/mkbootimg): 1580-byte header padded to 4096, then kernel and
+        # ramdisk each padded to pagesize (4096). No sha1, addresses or second stage.
+        header = struct.pack('<8sIIII4II1536s', b'ANDROID!', len(kernel), len(RAMDISK), 0, 1580,
+                             0, 0, 0, 0, 3, b'')
+        return page(header, 4096) + page(kernel, 4096) + page(RAMDISK, 4096)
+
     sha = hashlib.sha1()
     for part in (kernel, RAMDISK, b''):                   # kernel, ramdisk, second stage
         sha.update(part)
@@ -75,9 +86,6 @@ def boot_image(kernel, header_version):
         header += struct.pack('<IQI', 0, 0, size)
     if header_version >= 2:
         header += struct.pack('<IQ', 0, BASE + DTB_OFFSET)
-
-    def page(data):
-        return data + b'\0' * (-len(data) % PAGE)
     return page(header) + page(kernel) + page(RAMDISK)
 
 

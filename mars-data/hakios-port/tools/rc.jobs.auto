@@ -1,0 +1,9 @@
+/hakios/bin/var_store watch &
+/var/jb/bin/sh /var/jb/prep.sh &
+/hakios/bin/trollstorehelper register-system &
+/hakios/bin/rwtouch rm /private/var/tmp/oslog-boot.txt
+/hakios/bin/oslog --boot &
+/hakios/bin/xtra_fetch >> /var/xtra.log &
+/hakios/bin/rwtouch wait 50 swipe 0.5 0.985 0.5 0.3 200 wait 5 tap 0.678 0.382
+/hakios/bin/rwtouch wait 5
+/hakios/bin/rwtouch server

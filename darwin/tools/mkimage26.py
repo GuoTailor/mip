@@ -17,6 +17,10 @@ usage: [IOS=DIR] [WALLPAPER=COLOUR] [METAL=1] mkimage26.py [--min | --prune] [--
           them (the machine-learning ones excepted: METAL_LEFT_OUT). About 0.3 GB more: an image for the
           flash (darwin/tools/darwin-write.py), past what one fastboot download takes into RAM; and so with
           the frameworks' resources whole as well (flash_resource: models, tables; 2.6 GB more)
+  METAL_LIBS=1 adds only the MPS and RenderBox metallibs (METAL_FILES) a gpu=1 metal=1 boot reads
+          (without them SpringBoard aborts in MPSDeviceComputePipelineState: "metallib not found:
+          default.metallib for identifier com.apple.MetalPerformanceShaders.MPSImage"); compressed they
+          cost about 10 MB, so the image stays inside fastboot's 4 GiB - 1 download
 
 /System/Library/Extensions/HakiosMetal.bundle leads to /hakios/lib/HakiosMetal.bundle, the plug-in Metal opens
 when the kernel names it (boot-arg metal=1; components/metal/plugin/plugin, built by darwin/userland/metal.sh into the small image).
@@ -80,8 +84,10 @@ MIN_FILES = ['usr/lib/dyld', 'sbin/launchd', 'bin/ps', 'bin/df', 'usr/bin/uname'
 # Still pruned: Bridge (Apple Watch companion), SOSBuddy and Diagnostics (no cellular/field diagnostics),
 # SequoiaTranslator (Translate), ContinuityCaptureShieldUI. Setup (the setup assistant, "Hello") is kept since Metal
 # draws it: SpringBoard shows it with boot-arg setup=1 on a new data volume (userland/src/inject26.c).
+# (with these four left in, the 26.6.2 iPhone17,2 image is 4,326,330,368 bytes, past fastboot's 4 GiB - 1 download;
+# they are the largest user apps that nothing of the boot needs)
 PRUNED_APPS = ('Bridge', 'SOSBuddy', 'Diagnostics', 'DiagnosticsService', 'SequoiaTranslator',
-               'ContinuityCaptureShieldUI')
+               'ContinuityCaptureShieldUI', 'Maps', 'Music', 'Books', 'Freeform')
 # What cannot work on this phone and is big (Darwin 27's image is 4.59 GB with the rules above, over the
 # 4 GiB - 1 that fastboot can send in one download): the RAW camera's neural networks, Metal portrait
 # filters, the A13 camera ISP's firmware, DriverKit
@@ -101,8 +107,19 @@ EMOJI = 'System/Library/Fonts/CoreAddition/AppleColorEmoji-160px.ttc'
 # do without: linkd dies at its start without the App Intents schema database ("AppIntentSchemas/
 # Database.swift:80: Fatal error: Failed to open database connection: databaseFileMissing"); and
 # QuartzCore's shader resource stays beside its bundle, even with hardware graphics disabled.
+# SILManager's manifest and blobs: CASecureIndicatorLayer validates an indicator name ("Camera", "Microphone",
+# ...) through SILManagerIndicatorTypeIDFromName, whose SILManifest loads the .plist descriptors and sprite
+# blobs not from SILManager.framework but from the ExclaveOS cryptex mounted at
+# /private/preboot/Cryptexes/ExclaveOS (SILManagerAssets.framework, or SILManagerComponent.framework/
+# secureindicatorassets as its fallback). Without that tree the lookup returns -1 and SpringBoard aborts on
+# the uncaught exception CASecureIndicatorLayerInvalidName "Invalid indicator name Camera". The tree is
+# copied from the IPSW's Ap,ExclaveOS image (094-96252-093.dmg.aea) into the rootfs.
 KEPT_FILES = ('System/Library/PrivateFrameworks/AppIntentSchemas.framework/AppIntentSchemas.sqlite',
-              'System/Library/Frameworks/QuartzCore.framework/default.metallib')
+              'System/Library/Frameworks/QuartzCore.framework/default.metallib',
+              'System/Library/PrivateFrameworks/SILManager.framework/cam_mic.bin',
+              'System/Library/PrivateFrameworks/SILManager.framework/cursor.bin')
+KEPT_PREFIXES = ('private/preboot/Cryptexes/ExclaveOS/System/ExclaveKit/System/Library/PrivateFrameworks/SILManagerAssets.framework/',
+                 'private/preboot/Cryptexes/ExclaveOS/System/ExclaveKit/System/Library/Frameworks/SILManagerComponent.framework/')
 LOCTABLE_KEEP = ('en', 'Base', 'English', 'en_US', 'en_GB')
 # METAL=1: what the Metal driver (components/metal/src/metal_driver.m) needs that the rules above leave out. SpringBoard
 # makes an MPSImageGaussianBlur (Siri's orb) as soon as Metal has a device, and MetalPerformanceShaders asserts
@@ -244,7 +261,7 @@ def selection(minimal):
     # A launchd job is not usable without its executable. Framework-hosted daemons and large
     # /usr programs otherwise fall through the 16.5 resource-size limits and leave clients waiting.
     kept_files = set(KEPT_FILES)
-    if os.environ.get('METAL'):
+    if os.environ.get('METAL') or os.environ.get('METAL_LIBS'):
         kept_files.update(METAL_FILES)
     jobs = os.environ.get('LAUNCHDAEMONS')
     if jobs:
@@ -268,6 +285,7 @@ def selection(minimal):
             elif rel.startswith('private/var/'):
                 continue
             if sel.wanted_file(rel, os.path.getsize(full)) or rel in kept_files or \
+                    rel.startswith(KEPT_PREFIXES) or \
                     (METAL and rel.endswith('.metallib') and not rel.startswith(METAL_LEFT_OUT)) or \
                     (METAL and flash_resource(sel, rel)):
                 chosen.append((rel, full))
@@ -285,16 +303,17 @@ def selection(minimal):
     return chosen
 
 
-def english_lprojs():
+def advertised_lprojs():
     """
-    The English LANGUAGE.lproj directories of the bundles that went in, made where they are missing. Since iOS
-    16 most bundles keep every language's strings in one .loctable file, and the .lproj directories beside it are
-    empty: they are only how CoreFoundation knows which languages the bundle has. A walk of files never meets
-    an empty directory, so they were not in the image, and every string of such a bundle came out as its key --
-    SpringBoard's low battery alert said LOW_BATT_TITLE, ENABLE_LOW_POWER and CLOSE (select-system.py made
-    them for 16.5's image: KEEP_LANG).
+    The LANGUAGE.lproj directories of the bundles that went in for every language KEEP_LANG advertises (English
+    and Chinese), made where they are missing. Since iOS 16 most bundles keep every language's strings in one
+    .loctable file, and the .lproj directories beside it are empty: they are only how CoreFoundation knows which
+    languages a bundle has. A walk of files never meets an empty directory, so they were not in the image, and
+    every string of such a bundle came out as its key -- SpringBoard's low battery alert said LOW_BATT_TITLE,
+    ENABLE_LOW_POWER and CLOSE (select-system.py made them for 16.5's image: KEEP_LANG). Without the Chinese
+    ones CoreFoundation reports no zh localization, so Settings' language switch falls back to English.
     """
-    keep = ('en', 'Base', 'English', 'en_US', 'en_GB')
+    keep = ('en', 'Base', 'English', 'en_US', 'en_GB', 'zh_CN', 'zh_HK', 'zh_TW', 'zh-Hans', 'zh-Hant')
     made = 0
     for dp, dn, fns in os.walk(ROOT):
         for name in dn:
@@ -581,7 +600,7 @@ def main():
         chosen = [(rel, src) for rel, src in chosen if not pruned(rel)]
     with ThreadPoolExecutor(os.cpu_count()) as pool:
         stripped = sum(pool.map(place, chosen))
-    lprojs = english_lprojs()
+    lprojs = advertised_lprojs()
     # an identity of this image, new at every build: var_store keeps LaunchServices' database across boots only while the
     # image on the flash is the one it was made under, as Darwin makes it again after an update and not otherwise
     # (init/var_store.c, launchservices_settle; init/init.c for a data volume on the flash)
@@ -599,6 +618,12 @@ def main():
             continue
         os.makedirs(os.path.dirname(dst), exist_ok=True)
         os.symlink(target, dst)
+    # the shared cache's link on the root: dyld opens /System/Library/Caches/com.apple.dyld/ before it tries the
+    # cryptex path under /System/Cryptexes, and the iPhone17,2 cache lives only in the OS cryptex (CACHE_DIR)
+    cache_link = os.path.join(WORK, 'System/Library/Caches/com.apple.dyld')
+    if not os.path.lexists(cache_link):
+        os.makedirs(os.path.dirname(cache_link), exist_ok=True)
+        os.symlink('/' + CACHE_DIR, cache_link)
     # the audio server's output device (root26-darwin.sh): the HAL loads plug-ins from this directory only
     hal = os.path.join(WORK, 'System/Library/Audio/Plug-Ins/HAL/HakiosAudio.driver')
     if not os.path.lexists(hal):
@@ -674,7 +699,7 @@ def main():
             print(f'mkimage26: sapd + SAP cache placed at /usr/local/sapd (from {sapd_dir})')
         else:
             print(f'mkimage26: SAPD_DIR={sapd_dir} has no sapd-ios/sap-cache; sapd left out', file=sys.stderr)
-    print(f'mkimage26: {len(chosen)} files ({stripped} arm64e Mach-Os rewritten by pacstrip), {lprojs} empty English '
+    print(f'mkimage26: {len(chosen)} files ({stripped} arm64e Mach-Os rewritten by pacstrip), {lprojs} empty '
           f'.lproj directories, cache from {CACHE}')
     subprocess.run([sys.executable, APFS, '-z', '-o', out[0], 'System=' + WORK], check=True)
     if os.path.getsize(out[0]) > 0xffffffff:

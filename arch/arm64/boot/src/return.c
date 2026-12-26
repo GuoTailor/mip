@@ -152,18 +152,21 @@ __asm__ (
 __attribute__((noreturn)) static void
 jump_to_kernel(uint64_t entry, uint64_t boot_args_pa)
 {
+	uint64_t sp = 0;
+
+	__asm__ volatile ("mov %0, sp" : "=r" (sp));
+	/*
+	 * Last thing before the MMU goes off: write this stack back to RAM (dirty cache lines do
+	 * not survive, and we come back to this frame). Page by page with the translation checked:
+	 * the firmware leaves guard pages unmapped beside its stacks, and a cache operation on an
+	 * unmapped address is a data abort (console.c, clean_mapped_dcache).
+	 */
+	clean_mapped_dcache(sp - 0x2000, sp + 0x4000);
+	/* loader_ctx is read back by the return stub with the caches off: it must be in RAM */
+	clean_mapped_dcache((uint64_t)(uintptr_t)loader_ctx & ~63ULL,
+	    ((uint64_t)(uintptr_t)loader_ctx + sizeof(loader_ctx) + 63) & ~63ULL);
 	__asm__ volatile (
                 "msr daifset, #0xf\n"
-                /* Last thing before the MMU goes off: write this stack back to RAM
-                 * (dirty cache lines do not survive, and we come back to this frame). */
-                "mov x2, sp\n"
-                "sub x2, x2, #0x400\n"
-                "bic x2, x2, #63\n"
-                "add x3, x2, #0x4000\n"
-                "1: dc cvac, x2\n"
-                "add x2, x2, #64\n"
-                "cmp x2, x3\n"
-                "b.lo 1b\n"
                 "dsb sy\n"
                 "mrs x2, sctlr_el1\n"
                 "bic x2, x2, #0x1\n"    /* M: MMU off */
@@ -176,6 +179,6 @@ jump_to_kernel(uint64_t entry, uint64_t boot_args_pa)
                 "isb\n"
                 "mov x0, %1\n"
                 "br %0\n"
-                : : "r" (entry), "r" (boot_args_pa) : "x0", "x2", "x3");
+                : : "r" (entry), "r" (boot_args_pa) : "x0", "x2", "x3", "memory");
 	__builtin_unreachable();
 }

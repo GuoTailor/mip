@@ -1,0 +1,4 @@
+wait-log 90 bt-uart: done
+log bt1
+battery 20
+stop

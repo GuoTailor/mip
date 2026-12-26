@@ -115,7 +115,9 @@ class MiniIOSurface : public OSObject
 public:
 	uint32_t                        sid;
 	uint32_t                        holders;        /* clients, send rights, kernel users */
-	IOBufferMemoryDescriptor *      memory;         /* one page of shared state, then the pixels */
+	/* one page of shared state, then the pixels: an IOBufferMemoryDescriptor, or for the window server's frames of
+	 * the display's size an IOMemoryDescriptor over physical memory below 4 GB (MiniIOSurfaceSetScanout) */
+	IOMemoryDescriptor *            memory;
 	uint8_t *                       kbase;          /* the same, in the kernel */
 	/*
 	 * ... unless the surface was made around memory its maker has already (IOSurfaceAddress):

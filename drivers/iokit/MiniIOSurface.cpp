@@ -31,10 +31,12 @@
 #include <sys/systm.h>
 #include <sys/proc.h>
 #include <sys/sysctl.h>
+#include <vm/memory_types.h>
 
 #include "MiniIOSurface.h"
 
 extern "C" void hakios_tl(const char * format, ...) __printflike(1, 2);
+extern "C" vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size, unsigned int flags);
 /* hakios: once user space owns the console the kernel's IOLog reaches no log we can read: say it in the loader's */
 #define IOLog(...) hakios_tl(__VA_ARGS__)
 
@@ -272,11 +274,31 @@ surfaceMemoryClear(thread_call_param_t unused0 __unused, thread_call_param_t unu
 static uint32_t gScanoutWidth, gScanoutHeight;
 static IOLock * gScanoutLock;
 static struct {
-	IOBufferMemoryDescriptor *      memory;
+	IOMemoryDescriptor *            memory;
+	uint8_t *                       kern;          /* the same, in the kernel (the state page first) */
+	vm_size_t                       capacity;
 	uint64_t                        phys;
 	bool                            busy;
 	bool                            lingering;     /* let go by its surface while somebody else still held the memory */
 } gScanoutSlot[SCANOUT_SLOTS];
+
+/* The kernel's address of a surface's memory (its state page first): from the descriptor itself for the memory
+ * surfaces are usually made of, and from the slots above for the window server's frames. */
+static uint8_t *
+surfaceMemoryKernel(IOMemoryDescriptor * memory)
+{
+	IOBufferMemoryDescriptor * buffer = OSDynamicCast(IOBufferMemoryDescriptor, memory);
+
+	if (buffer != NULL) {
+		return (uint8_t *) buffer->getBytesNoCopy();
+	}
+	for (unsigned i = 0; i < SCANOUT_SLOTS; i++) {
+		if (gScanoutSlot[i].memory == memory) {
+			return gScanoutSlot[i].kern;
+		}
+	}
+	return NULL;
+}
 
 static IOBufferMemoryDescriptor *
 surfaceMemory(vm_size_t bytes)
@@ -420,7 +442,13 @@ MiniIOSurface::free(void)
 		memory->release();
 		memory = NULL;
 	} else if (memory != NULL) {
-		surfaceMemoryBack(memory);
+		IOBufferMemoryDescriptor * buffer = OSDynamicCast(IOBufferMemoryDescriptor, memory);
+
+		if (buffer != NULL) {
+			surfaceMemoryBack(buffer);
+		} else {
+			memory->release();
+		}
 		memory = NULL;
 	}
 	OSObject::free();
@@ -431,26 +459,49 @@ MiniIOSurface::free(void)
 unsigned
 MiniIOSurfaceSetScanout(uint32_t width, uint32_t height)
 {
-	/* a frame's rows as the window server lays them out (64-byte aligned, as a rule; 256 here) and room to spare */
-	const vm_size_t bytes = PAGE_SIZE + round_page(((width * 4 + 255) & ~255u) * (vm_size_t) height + 65536);
+	/* a frame's rows as the window server lays them out (64-byte aligned, as a rule; 256 here) and room to spare:
+	 * the window server's own allocation is its own number (15,548,416 bytes for a 1320x2868 frame, more than its
+	 * rows need), so a megabyte past them is given, and the GPU's mapping runs a few rows past its end as well */
+	const vm_size_t bytes = PAGE_SIZE + round_page(((width * 4 + 255) & ~255u) * (vm_size_t) height + (1u << 20));
 	unsigned made = 0;
 
 	if (gScanoutLock != NULL || width == 0 || height == 0) {
 		return 0;
 	}
 	gScanoutLock = IOLockAlloc();
-	for (unsigned i = 0; i < SCANOUT_SLOTS; i++) {
-		IOBufferMemoryDescriptor * memory = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
-		    kIODirectionInOut | kIOMemoryPhysicallyContiguous, bytes, 0x00000000fffff000ULL);
-		uint64_t phys = memory != NULL ? memory->getPhysicalSegment(0, NULL, kIOMemoryMapperNone) : 0;
+	/*
+	 * The display controller fetches from addresses below 4 GB, and the kernel's own window is above them on this
+	 * phone: the pieces come from the loader's window below 4 GB (boot-args lowdma=, lowdma_mb=), taken from its
+	 * top -- nothing else here uses it. RAM as any other: mapped write-back for the processor (it zeroes the
+	 * pieces and reads the GPU's frames out of them), and entered into the GPU and the window server as physical
+	 * pages (BoardGPU.cpp maps a physical descriptor's pages, createMappingInTask maps it into the client).
+	 */
+	uint64_t low = 0, mb = 0;
+	const bool lowGiven = PE_parse_boot_argn("lowdma", &low, sizeof(low)) && PE_parse_boot_argn("lowdma_mb", &mb, sizeof(mb)) &&
+	    low >= 0x80000000ULL && low < 0x100000000ULL && mb >= 64 && mb <= 1024 && low + (mb << 20) <= 0x100000000ULL;
+	uint64_t lowEnd = lowGiven ? low + (mb << 20) : 0;
 
-		if (memory == NULL || phys == 0 || phys + bytes > 0x100000000ULL) {
-			IOLog("MiniIOSurface: scanout: no piece %u of %lu KB below 4 GB (%s %#llx)\n", i, (unsigned long) (bytes >> 10),
-			    memory == NULL ? "none given" : "given at", (unsigned long long) phys);
+	for (unsigned i = 0; i < SCANOUT_SLOTS; i++) {
+		uint64_t phys = lowEnd >= bytes ? lowEnd - bytes : 0;
+		IOMemoryDescriptor * memory = NULL;
+		uint8_t * kern = NULL;
+
+		if (phys >= low && phys != 0) {
+			memory = IOMemoryDescriptor::withAddressRange(phys, bytes,
+			    kIODirectionInOut | kIOMemoryMapperNone | (IOOptionBits) (kIOCopybackCache << kIOMemoryBufferCacheShift), NULL);
+			kern = memory != NULL ? (uint8_t *) ml_io_map_unmappable((vm_offset_t) phys, bytes, VM_WIMG_DEFAULT) : NULL;
+		}
+		if (memory == NULL || kern == NULL) {
+			IOLog("MiniIOSurface: scanout: no piece %u of %lu KB below 4 GB (lowdma %#llx, %llu MB, piece at %#llx: %s)\n", i,
+			    (unsigned long) (bytes >> 10), (unsigned long long) low, (unsigned long long) mb, (unsigned long long) phys,
+			    memory == NULL ? "no descriptor" : "not mapped");
 			OSSafeReleaseNULL(memory);
 			break;
 		}
+		lowEnd = phys;
 		gScanoutSlot[i].memory = memory;
+		gScanoutSlot[i].kern = kern;
+		gScanoutSlot[i].capacity = bytes;
 		gScanoutSlot[i].phys = phys;
 		made++;
 	}
@@ -868,7 +919,7 @@ surfaceCreate(OSDictionary * props, IOReturn * error)
 			}
 			for (unsigned i = 0; i < SCANOUT_SLOTS && s->memory == NULL; i++) {
 				if (gScanoutSlot[i].memory != NULL && !gScanoutSlot[i].busy &&
-				    gScanoutSlot[i].memory->getCapacity() >= (vm_size_t) PAGE_SIZE + alloc) {
+				    gScanoutSlot[i].capacity >= (vm_size_t) PAGE_SIZE + alloc) {
 					gScanoutSlot[i].busy = true;
 					s->memory = gScanoutSlot[i].memory;
 					s->memory->retain();
@@ -877,10 +928,11 @@ surfaceCreate(OSDictionary * props, IOReturn * error)
 			}
 			IOLockUnlock(gScanoutLock);
 			if (s->memory != NULL) {
-				bzero(s->memory->getBytesNoCopy(), (size_t) PAGE_SIZE + alloc);
-				surfaceMemoryWriteBack(s->memory->getBytesNoCopy(), (vm_size_t) PAGE_SIZE + alloc);
+				bzero(surfaceMemoryKernel(s->memory), (size_t) PAGE_SIZE + alloc);
+				surfaceMemoryWriteBack(surfaceMemoryKernel(s->memory), (vm_size_t) PAGE_SIZE + alloc);
 			}
-			IOLog("MiniIOSurface: a %ux%u frame of the window server's (%u bytes): %s (%#llx)\n", width, height, alloc,
+			IOLog("MiniIOSurface: a %ux%u frame of the window server's (%u bytes, stride %llu, offset %llu): %s (%#llx)\n", width,
+			    height, alloc, (unsigned long long) bpr, (unsigned long long) offset,
 			    s->scanoutPhys != 0 ? "in one piece, for the display controller" : "no piece put aside free, as any other",
 			    (unsigned long long) s->scanoutPhys);
 		}
@@ -899,7 +951,7 @@ surfaceCreate(OSDictionary * props, IOReturn * error)
 		*error = kIOReturnNoMemory;
 		return NULL;
 	}
-	s->kbase = (uint8_t *) s->memory->getBytesNoCopy();
+	s->kbase = surfaceMemoryKernel(s->memory);
 	s->values = OSDictionary::withCapacity(4);
 	s->kpixels = s->kbase + PAGE_SIZE;
 	if (wrapped != NULL) {

@@ -1,0 +1,43 @@
+== XNULOADER run (usb) ==
+payload entry 'kernel' size 1480808
+payload entry 'ramdisk' size 400000
+payload entry 'rdimage' size 400000
+payload entry 'cmdline' size d1
+payload entry 'identity' size 4
+payload entry 'usb' size 2
+kernel va fffffff007004000..fffffff009a70000 entry fffffff00754f4a8
+rdimage: copying 400000 bytes to 208000000
+kernel loaded at pa 203004000..205a70000
+ramdisk at pa 205a70000 size 400000
+resident image at pa 208000000 size 400000: it is the root (md0), the payload ramdisk is md1
+ufs: firmware table 0: 5ad34ba-6f02-4214-952e-4da0398e2bb9 at a7470f90
+ufs: firmware table 1: 7739f24c-93d7-11d4-9a3a-090273fc14d at a7291018
+ufs: firmware table 2: 4c19049f-4137-4dd3-9c10-8b97a83ffdfa at a7470e60
+ufs: firmware table 3: 49152e77-1ada-4764-b7a2-7afefed95e8b at a7474458
+ufs: firmware table 4: b898d8dc-80a-40f7-99e3-31627b806a5a at cc16f3c65f5d23f3
+ufs: firmware table 5: eb9d2d31-2d88-11d3-9a16-090273fc14d at a7423000
+ufs: firmware table 6: f2fd1544-9794-4a2c-992e-e5bbcf20e394 at a7421000
+ufs: firmware table 7: dcfa911d-26eb-469f-a220-38b7dc461220 at a4433018
+ufs: unit 0: path 1.4[c145088609be55438bc130d64ff8e63a]
+ufs: unit 1: path 1.4[77d4908da339384aab9e586ff69ed051]
+ufs: unit 2: path 1.4[6858f8edec87774f9cda5f10df2fe601]
+ufs: unit 3: path 1.4[2490e61aeb8af84dbc980032dbdf5024]
+ufs: unit 4: path 1.4[85193fd307f1854abe3868dc7ad32cea]
+ufs: unit 5: path 1.4[5fd0a14b8e083f48a97eb19b9ccf59b0]
+ufs: block service: 121 partitions and 6 units, page a1257000, buffer a125b000 of 4096 KB
+return slot patched at 2035507f0, checkpoint 0
+identity d94
+front-cam-rotation-isp 0 (K90 mounting angle)
+nvram: bank 0: not a whole bank
+nvram: bank 1: generation 2
+product/audio: acoustic-id 8017
+cores for the kernel, in the order it takes them: 700 600 500 400 300 200 100
+device tree 208400000 len 4b9c, boot_args 208410000, top 208414000
+cmdline: debug=0x8 hv_wdt_pet=1 ufs_shared_pa=0x00000000a1257000 debug=0x10e rootdev=md0 root_apfs=ufs_darwin launchd_unsecure_cache=1 cpus=4 bootcpu=7 dl_max=1 ufs=2 ufs_native=0 boot_defaults=0 fbwidth=1320 fbheight=2868 fbpitch=460 fb_dcs=0 fb_flip=0 usertrap=1 applog=1 autounlock=1
+the kernel will run on core 700 (this is core 0)
+jumping to 20354f4a8
+log: 4096 bytes written to logdump (0), read back the same (0)
+core 700: the firmware answers 0 to the request to start it
+log: 4096 bytes written to logdump (0), read back the same (0)
+kernel returned: log at 203ea5000, 51906 bytes
+log: 57344 bytes written to logdump (0), read back the same (0)

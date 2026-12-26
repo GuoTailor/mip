@@ -523,6 +523,9 @@ apfs_fs_setattr(struct apfs_wvol *v, uint64_t id, uint32_t mask, const struct ap
 	if (mask & APFS_SET_FLAGS) {
 		IV(&i)->bsd_flags = a->bsd_flags;
 	}
+	if (mask & APFS_SET_IFLAGS) {
+		IV(&i)->internal_flags = (IV(&i)->internal_flags | a->iflags_on) & ~a->iflags_off;
+	}
 	if (mask & APFS_SET_PCLASS) {
 		IV(&i)->default_protection_class = a->pclass;
 		IV(&i)->internal_flags |= APFS_INODE_PROT_CLASS_EXPLICIT;

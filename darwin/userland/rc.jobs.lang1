@@ -1,0 +1,11 @@
+# lang1: home screen, then Settings > General scrolled to the Language & Region row
+/hakios/bin/oslog --boot &
+/hakios/bin/rwtouch wait 50 swipe 0.5 0.985 0.5 0.3 200 wait 5 tap 0.678 0.382
+/hakios/bin/rwtouch wait 20
+/hakios/bin/rwtouch button home wait 4
+echo lang-home
+/hakios/bin/rwtouch open com.apple.Preferences wait 15
+/hakios/bin/rwtouch tap 0.1 0.09 wait 2 tap 0.1 0.09 wait 2 tap 0.5 0.59 wait 4
+/hakios/bin/rwtouch swipe 0.5 0.82 0.5 0.15 350 wait 3
+echo lang-scroll
+/hakios/bin/rwtouch wait 600

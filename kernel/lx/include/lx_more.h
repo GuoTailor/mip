@@ -9,11 +9,13 @@
 #include <linux/interrupt.h>
 #include <linux/dma-mapping.h>
 #include <linux/module.h>
+#include <linux/delay.h>
 #include <linux/ieee80211.h>
 #include <net/cfg80211.h>
 
 /* --- interrupts: how the line is triggered is the kernel's knowledge, not the driver's */
 #define IRQF_TRIGGER_RISING	0x0001
+#define IRQF_NO_SUSPEND		0x0000	/* nothing here suspends */
 #define IRQ_NOAUTOEN		(1 << 12)	/* request_irq() leaves the interrupt disabled */
 #define IRQ_DISABLE_UNLAZY	(1 << 19)	/* disable_irq() masks at once: it always does here */
 int enable_irq_wake(unsigned int irq);
@@ -21,6 +23,21 @@ int disable_irq_wake(unsigned int irq);
 
 /* the phone is not woken by its radio: nothing here suspends */
 static inline bool device_may_wakeup(struct device *dev) { return (false); }
+
+#define vcalloc(n, size)	kvmalloc_array((n), (size), GFP_KERNEL | __GFP_ZERO)
+
+int irq_set_affinity_and_hint(unsigned int irq, const void *mask);
+
+/* Linux has these even without CONFIG_PM_SLEEP; FreeBSD's pm.h only under it. */
+#ifndef SET_SYSTEM_SLEEP_PM_OPS
+#define SET_SYSTEM_SLEEP_PM_OPS(suspend_fn, resume_fn)
+#endif
+#ifndef SET_LATE_SYSTEM_SLEEP_PM_OPS
+#define SET_LATE_SYSTEM_SLEEP_PM_OPS(suspend_fn, resume_fn)
+#endif
+#ifndef SET_NOIRQ_SYSTEM_SLEEP_PM_OPS
+#define SET_NOIRQ_SYSTEM_SLEEP_PM_OPS(suspend_fn, resume_fn)
+#endif
 
 /* --- DMA: memory for the device that need not be coherent, and the barriers around ring indices */
 void *dma_alloc_noncoherent(struct device *dev, size_t size, dma_addr_t *handle,

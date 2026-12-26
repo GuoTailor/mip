@@ -120,7 +120,7 @@ unsigned stageCachePrune() { return 0; }   // (no compiler, no stages of its own
 
 namespace {
 
-// A compiler for the chip, as the kernel names it (Mesa's table resolves 0x06030500 to the Adreno 7c+ Gen 3 row), one for
+// A compiler for the chip, as the kernel names it (Mesa resolves 0x06060001 through GPUId(660)'s 0xff wildcard), one for
 // each thread that compiles: ir3 keeps state in the compiler object (compileStage turns its preamble off and on again),
 // and with one for the process and a lock around every compilation the window server's thread waited for whatever the
 // specialising thread had begun -- 1 to 2.5 s an uber shader variant on the phone, 140 of them behind Settings, and a
@@ -1500,7 +1500,7 @@ bool hasCompiler() { return theCompiler() != nullptr; }
 
 std::unique_ptr<CompiledKernel> compileAirOnce(const void* bitcode, size_t size, std::string* why, const FunctionConstants& constants) {
     if (theCompiler() == nullptr) {
-        refuse(why, "ir3 has no compiler for chip 0x06030500");
+        refuse(why, "ir3 has no compiler for chip 0x06060001");
         return nullptr;
     }
     Translation t;
@@ -1791,7 +1791,7 @@ std::string stageCacheFileName(const void* bitcode, size_t size, const FunctionC
 
 bool knownBufferControlBytes(const void* bitcode, size_t size, const FunctionConstants& constants, uint32_t binding, size_t length,
                              std::vector<uint8_t>* mask, std::string* why) {
-    if (theCompiler() == nullptr) return refuse(why, "ir3 has no compiler for chip 0x06030500");
+    if (theCompiler() == nullptr) return refuse(why, "ir3 has no compiler for chip 0x06060001");
     // the function's NIR as a specialisation starts from (the kept translation of the module), nothing folded
     KnownBuffer none;
     none.binding = binding;
@@ -2005,7 +2005,7 @@ std::unique_ptr<CompiledStage> compileStageCached(const void* bitcode, size_t si
 std::unique_ptr<CompiledStage> compileStage(const void* bitcode, size_t size, std::string* why, const FunctionConstants& constants, uint32_t iboBase,
                                            const KnownBuffer* known, uint32_t fbSamples) {
     if (theCompiler() == nullptr) {
-        refuse(why, "ir3 has no compiler for chip 0x06030500");
+        refuse(why, "ir3 has no compiler for chip 0x06060001");
         return nullptr;
     }
     // (said as it returns, found or compiled: the boot screen's bar)
@@ -2274,7 +2274,7 @@ std::unique_ptr<CompiledKernel> lookupKernelCached(const std::string& name) {
 
 std::unique_ptr<CompiledKernel> compileAir(const void* bitcode, size_t size, std::string* why, const FunctionConstants& constants) {
     if (theCompiler() == nullptr) {
-        refuse(why, "ir3 has no compiler for chip 0x06030500");
+        refuse(why, "ir3 has no compiler for chip 0x06060001");
         return nullptr;
     }
     const std::string name = kernelCacheName(bitcode, size, constants, tStageIn);

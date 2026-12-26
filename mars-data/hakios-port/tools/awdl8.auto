@@ -1,0 +1,18 @@
+wait-log 180 bt-uart: identification complete
+wait 15
+cmd button home
+wait 1
+cmd swipe 0.85 0.005 0.85 0.5 300
+wait 2
+cmd hold 0.30 0.235 800
+wait 2
+cmd tap 0.71 0.31
+wait 1
+cmd tap 0.55 0.343
+wait 5
+shot cc4
+wait 10
+cmd tail /private/var/tmp/oslog-boot.txt 80
+log awdl8
+battery 20
+stop

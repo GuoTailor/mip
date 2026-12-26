@@ -16,5 +16,11 @@ void	lx_station_leave(void);		/* lx_80211.c: leave it, and the interface down */
 int	lx_station_send(const unsigned char *frame, unsigned long length);	/* lx_80211.c: an Ethernet frame for the network */
 int	lx_station_offer(void);	/* lx_80211.c: the station given to the kernel to ask (sys/board/sta.h); 0, or an errno */
 void	lx_station_withdraw(void);	/* lx_80211.c: ... and taken back */
+int	lx_tasklets_init(void);	/* lx_pci.c: the thread that runs tasklets */
+void	*lx_pci_get_ab(void);		/* lx_pci.c: the driver's ath11k_base once the endpoint is bound */
+int	lx_qrtr_init(void);		/* lx_qrtr.c: register the MHI driver of the IPCR channels */
+int	lx_initcall_mhi_init(void);	/* drivers/bus/mhi/host/init.c through lx_prelude.h */
+int	lx_initcall_ath11k_pci_init(void);	/* ath11k/pci.c through lx_prelude.h */
+void	lx_exitcall_ath11k_pci_exit(void);	/* ... and its removal */
 
 #endif

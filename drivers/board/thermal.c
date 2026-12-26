@@ -52,6 +52,7 @@
 #include <machine/machine_routines.h>
 #include <pexpert/pexpert.h>
 #include <sys/errno.h>
+#include <sys/board/input.h>
 #include <sys/sysctl.h>
 #include <sys/systm.h>
 
@@ -96,6 +97,15 @@ static unsigned groups;                         /* how many groups of cores the 
 static bool scmi;                               /* the groups are SCMI performance domains (no EPSS) */
 static volatile int32_t hottest = TH_NONE;
 static volatile uint32_t step, most;
+/* what Darwin's sensors report separately: each CPU cluster, the GPU's two sensors, the battery */
+static volatile int32_t cluster_tenths[TH_DOMAINS] = { TH_NONE, TH_NONE, TH_NONE, TH_NONE };
+static volatile int32_t gpu_tenths[2] = { TH_NONE, TH_NONE };
+static volatile int32_t battery_tenths = TH_NONE;
+/* With the load governor on (cpufreq=1, cpu_gov!=0) the limiter does not write the EPSS rows itself: it
+ * leaves each group's highest allowed row here and board/cpufreq.c's governor stays under it. */
+static uint32_t cap_row[TH_DOMAINS] = { UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX };
+static bool gov_cap_mode;
+static uint32_t battery_state;                  /* 0 cool, 1 warm (42 C), 2 hot (45 C), 2 C hysteresis */
 
 #define HAKIOS_MMIO_SYNC
 #include "mmio.h"
@@ -124,6 +134,12 @@ tenths_text(int32_t t, char *text, size_t size)
 	return text;
 }
 
+static const char *
+temp_text(int32_t t, char *text, size_t size)
+{
+	return t == TH_NONE ? "-" : tenths_text(t, text, size);
+}
+
 /*
  * The sensors that have had a reading at some look. One of them silent now (no reading in four tries) is not a sensor
  * that is not wired up: it is one whose temperature is not known this look -- and it may well be the hottest, the one
@@ -135,6 +151,39 @@ static bool answered[TH_CONTROLLERS * TH_SENSORS];
  * the hottest reading of every sensor of every controller, and which it is (controller * 16 + sensor); `*silent`: how many
  * of the sensors that answered at an earlier look have no reading now
  */
+static int32_t
+max_sensors(const int32_t *r, unsigned controller, unsigned first, unsigned last)
+{
+	int32_t hot = TH_NONE;
+
+	for (unsigned s = first; s <= last; s++) {
+		int32_t t = r[controller * TH_SENSORS + s];
+
+		if (t != TH_NONE && t > hot) {
+			hot = t;
+		}
+	}
+	return hot;
+}
+
+/* The sensors' names are the SoC's device tree's (SM8350: tsens0 has cpu-0-0..3 at 1..4 and
+ * cpu-1-0..7 at 7..14 -- two sensors a big core, 4 to 7; tsens1 has gpuss-0/1 at 1 and 2). */
+static void
+update_temps(const int32_t *r)
+{
+	bool sm8350 = this_board != NULL && this_board->soc != NULL && strcmp(this_board->soc, "sm8350") == 0;
+	int batt;
+
+	cluster_tenths[0] = sm8350 ? max_sensors(r, 0, 1, 4) : TH_NONE;
+	cluster_tenths[1] = sm8350 ? max_sensors(r, 0, 7, 12) : TH_NONE;
+	cluster_tenths[2] = sm8350 ? max_sensors(r, 0, 13, 14) : TH_NONE;
+	cluster_tenths[3] = TH_NONE;
+	gpu_tenths[0] = sm8350 ? r[1 * TH_SENSORS + 1] : TH_NONE;
+	gpu_tenths[1] = sm8350 ? r[1 * TH_SENSORS + 2] : TH_NONE;
+	batt = hakios_battery_temperature();
+	battery_tenths = batt > -100 ? batt * 10 : TH_NONE;
+}
+
 static int32_t
 read_hottest(unsigned *which, unsigned *silent)
 {
@@ -159,6 +208,7 @@ read_hottest(unsigned *which, unsigned *silent)
 			readings[n++] = t;
 		}
 	}
+	update_temps(readings);
 	hot = th_hottest(readings, n);
 	*which = 0;
 	for (unsigned i = 0; i < n && hot != TH_NONE; i++) {
@@ -216,9 +266,20 @@ read_table(unsigned d)
 	/*
 	 * never above where the group is now: this only holds back, it does not raise -- nor past the table's last row,
 	 * whatever the register reads (Linux's qcom_cpufreq_get_freq() bounds it the same way); the rows written are between
-	 * the floor and this one
+	 * the floor and this one. With the load governor on (gov_cap_mode) the rows are its to choose up to the table's
+	 * top: the governor may already have lowered them between cpufreq_init() and here, and taking that lowered row
+	 * for the group's top would cap it there for the rest of the run (the small and big groups sat at their lowest
+	 * row with no way up while only the prime core scaled). The limiter caps the top row when hot instead.
 	 */
-	top_row[d] = row_now[d] = MIN(rd(epss[d] + layout->perf_state), last);
+	uint32_t cur = MIN(rd(epss[d] + layout->perf_state), last);
+
+	if (gov_cap_mode) {
+		top_row[d] = last;
+		row_now[d] = cur;
+		cap_row[d] = last;
+	} else {
+		top_row[d] = row_now[d] = cur;
+	}
 	if (floor_row[d] == UINT32_MAX || floor_row[d] > top_row[d]) {
 		floor_row[d] = top_row[d];
 	}
@@ -230,7 +291,11 @@ apply(uint32_t s)
 	for (unsigned d = 0; d < TH_DOMAINS; d++) {
 		uint32_t row = th_row(top_row[d], floor_row[d], s);
 
-		if (d < groups && scmi && row != row_now[d]) {
+		if (gov_cap_mode) {
+			if (d < groups && epss[d] != 0) {
+				cap_row[d] = row;
+			}
+		} else if (d < groups && scmi && row != row_now[d]) {
 			if (hakios_scmi_perf_set(d, row) == 0) {
 				row_now[d] = row;
 			}
@@ -240,6 +305,17 @@ apply(uint32_t s)
 		}
 	}
 	hakios_backlight_set_cap(th_backlight_cap(s, most, 600));
+}
+
+/* The highest row the thermal limiter allows a group now, or UINT32_MAX when it is not held back
+ * (board/cpufreq.c's load governor keeps under it while still scaling by load). */
+uint32_t
+hakios_thermal_cap_row(uint32_t domain)
+{
+	if (mode < 2 || !gov_cap_mode || domain >= TH_DOMAINS) {
+		return UINT32_MAX;
+	}
+	return cap_row[domain];
 }
 
 #define PERIOD_MS       1000
@@ -273,6 +349,33 @@ th_thread(__unused void *argument, __unused wait_result_t result)
 				in_force = now;
 			}
 			next = th_next_step(step, most, t, &in_force);
+			/* the battery's guard, with 2 C of hysteresis: 42 C holds the processors back, 45 C to the floor */
+			{
+				int batt_c = hakios_battery_temperature();
+				uint32_t batt_step = 0;
+
+				if (batt_c > -100) {
+					if (batt_c >= 45) {
+						battery_state = 2;
+					} else if (batt_c >= 42) {
+						if (battery_state != 2 || batt_c >= 43) {
+							battery_state = 1;
+						}
+					} else if (batt_c < 40) {
+						battery_state = 0;
+					} else if (battery_state == 2 && batt_c < 43) {
+						battery_state = 1;
+					}
+				}
+				if (battery_state == 2) {
+					batt_step = most;
+				} else if (battery_state == 1) {
+					batt_step = MIN(most, 3u);
+				}
+				if (next < batt_step) {
+					next = batt_step;
+				}
+			}
 			/*
 			 * nothing given back while a sensor that has answered before is silent: the hottest of the others may be
 			 * cool, but the silent one may be the one that was hot -- the processors' own, under them -- and taking the
@@ -291,6 +394,11 @@ th_thread(__unused void *argument, __unused wait_result_t result)
 			}
 			step = next;
 			apply(step);
+			if (gov_cap_mode) {
+				for (unsigned d = 0; d < groups && epss[d] != 0; d++) {
+					row_now[d] = MIN(rd(epss[d] + layout->perf_state), top_row[d]);
+				}
+			}
 			if (step != said_step) {
 				char rows[48], degrees[16];
 
@@ -300,10 +408,14 @@ th_thread(__unused void *argument, __unused wait_result_t result)
 			}
 		}
 		if (looks++ % 10 == 0) {
-			char degrees[16];
+			char degrees[16], c0[16], c1[16], c2[16], g0[16], g1[16], b[16];
 
 			say("thermal: hottest sensor %s C%s\n", tenths_text(t, degrees, sizeof(degrees)),
 			    mode >= 2 ? "" : " (thermal=1: looking only)");
+			say("thermal: temps cpu %s %s %s C gpu %s %s C battery %s C\n",
+			    temp_text(cluster_tenths[0], c0, sizeof(c0)), temp_text(cluster_tenths[1], c1, sizeof(c1)),
+			    temp_text(cluster_tenths[2], c2, sizeof(c2)), temp_text(gpu_tenths[0], g0, sizeof(g0)),
+			    temp_text(gpu_tenths[1], g1, sizeof(g1)), temp_text(battery_tenths, b, sizeof(b)));
 		}
 		assert_wait_timeout(&poke, THREAD_UNINT, period_ms, NSEC_PER_MSEC);
 		thread_block(THREAD_CONTINUE_NULL);
@@ -325,6 +437,20 @@ hakios_thermal_step(uint32_t *of)
 SYSCTL_NODE(_hw, OID_AUTO, thermal, CTLFLAG_RW | CTLFLAG_LOCKED, 0, "keeping the phone from getting hot");
 SYSCTL_INT(_hw_thermal, OID_AUTO, hottest, CTLFLAG_RD | CTLFLAG_LOCKED, __DEVOLATILE(int32_t *, &hottest), 0,
     "the hottest sensor, tenths of a degree");
+SYSCTL_INT(_hw_thermal, OID_AUTO, cpu0_temp, CTLFLAG_RD | CTLFLAG_LOCKED, __DEVOLATILE(int32_t *, &cluster_tenths[0]), 0,
+    "CPU cluster 0 (small cores) temperature, tenths of a degree");
+SYSCTL_INT(_hw_thermal, OID_AUTO, cpu1_temp, CTLFLAG_RD | CTLFLAG_LOCKED, __DEVOLATILE(int32_t *, &cluster_tenths[1]), 0,
+    "CPU cluster 1 (big cores) temperature, tenths of a degree");
+SYSCTL_INT(_hw_thermal, OID_AUTO, cpu2_temp, CTLFLAG_RD | CTLFLAG_LOCKED, __DEVOLATILE(int32_t *, &cluster_tenths[2]), 0,
+    "CPU cluster 2 (prime core) temperature, tenths of a degree");
+SYSCTL_INT(_hw_thermal, OID_AUTO, gpu_temp, CTLFLAG_RD | CTLFLAG_LOCKED, __DEVOLATILE(int32_t *, &gpu_tenths[0]), 0,
+    "GPU sensor 0 (gpuss-0), tenths of a degree");
+SYSCTL_INT(_hw_thermal, OID_AUTO, gpu_temp0, CTLFLAG_RD | CTLFLAG_LOCKED, __DEVOLATILE(int32_t *, &gpu_tenths[0]), 0,
+    "GPU sensor 0 (gpuss-0), tenths of a degree");
+SYSCTL_INT(_hw_thermal, OID_AUTO, gpu_temp1, CTLFLAG_RD | CTLFLAG_LOCKED, __DEVOLATILE(int32_t *, &gpu_tenths[1]), 0,
+    "GPU sensor 1 (gpuss-1), tenths of a degree");
+SYSCTL_INT(_hw_thermal, OID_AUTO, battery_temp, CTLFLAG_RD | CTLFLAG_LOCKED, __DEVOLATILE(int32_t *, &battery_tenths), 0,
+    "battery temperature, tenths of a degree");
 SYSCTL_UINT(_hw_thermal, OID_AUTO, step, CTLFLAG_RD | CTLFLAG_LOCKED, __DEVOLATILE(uint32_t *, &step), 0,
     "how far held back");
 SYSCTL_UINT(_hw_thermal, OID_AUTO, most, CTLFLAG_RD | CTLFLAG_LOCKED, __DEVOLATILE(uint32_t *, &most), 0,
@@ -408,6 +534,16 @@ hakios_thermal_init(void)
 	for (unsigned c = 0; c < TH_CONTROLLERS; c++) {
 		tsens[c] = this_board->thermal.tsens[c] ? ml_io_map(this_board->thermal.tsens[c], 0x200) : 0;
 	}
+	for (unsigned d = 0; d < TH_DOMAINS; d++) {
+		cap_row[d] = UINT32_MAX;
+	}
+	{
+		uint32_t cpufreq_on = 0, cpu_gov = 1;
+
+		PE_parse_boot_argn("cpufreq", &cpufreq_on, sizeof(cpufreq_on));
+		PE_parse_boot_argn("cpu_gov", &cpu_gov, sizeof(cpu_gov));
+		gov_cap_mode = mode >= 2 && !scmi && this_board->cpufreq.epss != 0 && cpufreq_on != 0 && cpu_gov != 0;
+	}
 	most = 0;
 	if (scmi) {
 		for (unsigned d = 0; d < groups; d++) {
@@ -433,10 +569,11 @@ hakios_thermal_init(void)
 	{
 		char tops[48], floors[48];
 
-		say("thermal: %s: trip %d.%d C, clear %d.%d C, critical %d.%d C; the groups at rows %s, floors %s%s\n",
+		say("thermal: %s: trip %d.%d C, clear %d.%d C, critical %d.%d C; the groups at rows %s, floors %s%s%s\n",
 		    this_board->name, policy.trip / 10, policy.trip % 10, policy.clear / 10, policy.clear % 10,
 		    policy.critical / 10, policy.critical % 10, rows_text(top_row, tops, sizeof(tops)),
-		    rows_text(floor_row, floors, sizeof(floors)), mode >= 2 ? "" : " (thermal=1: looking only)");
+		    rows_text(floor_row, floors, sizeof(floors)), mode >= 2 ? "" : " (thermal=1: looking only)",
+		    gov_cap_mode ? "; the load governor stays under the cap" : "");
 	}
 	if (kernel_thread_start(th_thread, NULL, &thread) == KERN_SUCCESS) {
 		thread_set_thread_name(thread, "thermal");
@@ -450,7 +587,22 @@ hakios_thermal_quiesce(void)
 {
 	/* SCMI: nothing is asked here -- hakios_scmi_perf_quiesce(), called after this, asks each domain back to the level
 	 * it was found at, held back or not */
-	if (mode < 2 || step == 0 || scmi) {
+	if (mode < 2 || scmi) {
+		return;
+	}
+	if (gov_cap_mode) {
+		bool any = false;
+
+		for (unsigned d = 0; d < TH_DOMAINS; d++) {
+			any |= cap_row[d] != UINT32_MAX;
+			cap_row[d] = UINT32_MAX;
+		}
+		if (any) {
+			say("thermal: at the run's end: the caps cleared (the groups were put back by cpufreq)\n");
+		}
+		return;
+	}
+	if (step == 0) {
 		return;
 	}
 	for (unsigned d = 0; d < TH_DOMAINS; d++) {

@@ -1,0 +1,673 @@
+{
+ "schema": "zeta-dyld-cache-proof-v1",
+ "cache": "/tmp/d94sys/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64e",
+ "images": {
+  "/usr/lib/libSystem.B.dylib": {
+   "unlowerable": [],
+   "kept": {},
+   "file": 77,
+   "proven_instructions": 662,
+   "tables": 0,
+   "roots": {
+    "unwind": 23,
+    "pointer_accepted": 0,
+    "start_accepted": 0,
+    "rejected": [],
+    "landing_accepted": 0,
+    "stub_accepted": 61,
+    "gap_accepted": 0
+   },
+   "anomalies": {},
+   "seconds": 0.1,
+   "edit_count": 73,
+   "unproven_count": 0,
+   "edits_by_evidence": {
+    "unwind": 12,
+    "stub": 61
+   },
+   "result_file": "238807fd6f9feec9.npz",
+   "reproven_with_calls": false
+  }
+ },
+ "islands": [
+  {
+   "unlowerable": [],
+   "kept": {},
+   "file": 2,
+   "proven_instructions": 0,
+   "tables": 0,
+   "roots": {
+    "call": 0
+   },
+   "anomalies": {},
+   "edit_count": 0,
+   "unproven_count": 1011,
+   "edits_by_evidence": {},
+   "address": "0x186bc8000",
+   "size": 278528,
+   "result_file": "island-186bc8000.npz"
+  },
+  {
+   "unlowerable": [],
+   "kept": {},
+   "file": 4,
+   "proven_instructions": 0,
+   "tables": 0,
+   "roots": {
+    "call": 0
+   },
+   "anomalies": {},
+   "edit_count": 0,
+   "unproven_count": 497,
+   "edits_by_evidence": {},
+   "address": "0x18d804000",
+   "size": 294912,
+   "result_file": "island-18d804000.npz"
+  },
+  {
+   "unlowerable": [],
+   "kept": {},
+   "file": 6,
+   "proven_instructions": 0,
+   "tables": 0,
+   "roots": {
+    "call": 0
+   },
+   "anomalies": {},
+   "edit_count": 0,
+   "unproven_count": 816,
+   "edits_by_evidence": {},
+   "address": "0x193fa4000",
+   "size": 409600,
+   "result_file": "island-193fa4000.npz"
+  },
+  {
+   "unlowerable": [],
+   "kept": {},
+   "file": 8,
+   "proven_instructions": 0,
+   "tables": 0,
+   "roots": {
+    "call": 0
+   },
+   "anomalies": {},
+   "edit_count": 0,
+   "unproven_count": 831,
+   "edits_by_evidence": {},
+   "address": "0x19ac0c000",
+   "size": 360448,
+   "result_file": "island-19ac0c000.npz"
+  },
+  {
+   "unlowerable": [],
+   "kept": {},
+   "file": 10,
+   "proven_instructions": 0,
+   "tables": 0,
+   "roots": {
+    "call": 0
+   },
+   "anomalies": {},
+   "edit_count": 0,
+   "unproven_count": 553,
+   "edits_by_evidence": {},
+   "address": "0x19ff7c000",
+   "size": 311296,
+   "result_file": "island-19ff7c000.npz"
+  },
+  {
+   "unlowerable": [],
+   "kept": {},
+   "file": 12,
+   "proven_instructions": 0,
+   "tables": 0,
+   "roots": {
+    "call": 0
+   },
+   "anomalies": {},
+   "edit_count": 0,
+   "unproven_count": 0,
+   "edits_by_evidence": {},
+   "address": "0x1a5634000",
+   "size": 212992,
+   "result_file": "island-1a5634000.npz"
+  },
+  {
+   "unlowerable": [],
+   "kept": {},
+   "file": 14,
+   "proven_instructions": 0,
+   "tables": 0,
+   "roots": {
+    "call": 0
+   },
+   "anomalies": {},
+   "edit_count": 0,
+   "unproven_count": 0,
+   "edits_by_evidence": {},
+   "address": "0x1abaa0000",
+   "size": 376832,
+   "result_file": "island-1abaa0000.npz"
+  },
+  {
+   "unlowerable": [],
+   "kept": {},
+   "file": 16,
+   "proven_instructions": 0,
+   "tables": 0,
+   "roots": {
+    "call": 0
+   },
+   "anomalies": {},
+   "edit_count": 0,
+   "unproven_count": 0,
+   "edits_by_evidence": {},
+   "address": "0x1b2544000",
+   "size": 425984,
+   "result_file": "island-1b2544000.npz"
+  },
+  {
+   "unlowerable": [],
+   "kept": {},
+   "file": 18,
+   "proven_instructions": 0,
+   "tables": 0,
+   "roots": {
+    "call": 0
+   },
+   "anomalies": {},
+   "edit_count": 0,
+   "unproven_count": 0,
+   "edits_by_evidence": {},
+   "address": "0x1b9350000",
+   "size": 458752,
+   "result_file": "island-1b9350000.npz"
+  },
+  {
+   "unlowerable": [],
+   "kept": {},
+   "file": 20,
+   "proven_instructions": 0,
+   "tables": 0,
+   "roots": {
+    "call": 0
+   },
+   "anomalies": {},
+   "edit_count": 0,
+   "unproven_count": 0,
+   "edits_by_evidence": {},
+   "address": "0x1bfbb8000",
+   "size": 606208,
+   "result_file": "island-1bfbb8000.npz"
+  },
+  {
+   "unlowerable": [],
+   "kept": {},
+   "file": 22,
+   "proven_instructions": 0,
+   "tables": 0,
+   "roots": {
+    "call": 0
+   },
+   "anomalies": {},
+   "edit_count": 0,
+   "unproven_count": 0,
+   "edits_by_evidence": {},
+   "address": "0x1c68c0000",
+   "size": 606208,
+   "result_file": "island-1c68c0000.npz"
+  },
+  {
+   "unlowerable": [],
+   "kept": {},
+   "file": 24,
+   "proven_instructions": 0,
+   "tables": 0,
+   "roots": {
+    "call": 0
+   },
+   "anomalies": {},
+   "edit_count": 0,
+   "unproven_count": 0,
+   "edits_by_evidence": {},
+   "address": "0x1cd180000",
+   "size": 540672,
+   "result_file": "island-1cd180000.npz"
+  },
+  {
+   "unlowerable": [],
+   "kept": {},
+   "file": 26,
+   "proven_instructions": 0,
+   "tables": 0,
+   "roots": {
+    "call": 0
+   },
+   "anomalies": {},
+   "edit_count": 0,
+   "unproven_count": 0,
+   "edits_by_evidence": {},
+   "address": "0x1d3f80000",
+   "size": 229376,
+   "result_file": "island-1d3f80000.npz"
+  },
+  {
+   "unlowerable": [],
+   "kept": {},
+   "file": 28,
+   "proven_instructions": 0,
+   "tables": 0,
+   "roots": {
+    "call": 0
+   },
+   "anomalies": {},
+   "edit_count": 0,
+   "unproven_count": 0,
+   "edits_by_evidence": {},
+   "address": "0x1dace0000",
+   "size": 524288,
+   "result_file": "island-1dace0000.npz"
+  },
+  {
+   "unlowerable": [],
+   "kept": {},
+   "file": 30,
+   "proven_instructions": 0,
+   "tables": 0,
+   "roots": {
+    "call": 0
+   },
+   "anomalies": {},
+   "edit_count": 0,
+   "unproven_count": 0,
+   "edits_by_evidence": {},
+   "address": "0x1e17f0000",
+   "size": 671744,
+   "result_file": "island-1e17f0000.npz"
+  },
+  {
+   "unlowerable": [],
+   "kept": {},
+   "file": 32,
+   "proven_instructions": 0,
+   "tables": 0,
+   "roots": {
+    "call": 0
+   },
+   "anomalies": {},
+   "edit_count": 0,
+   "unproven_count": 0,
+   "edits_by_evidence": {},
+   "address": "0x1e5cc4000",
+   "size": 311296,
+   "result_file": "island-1e5cc4000.npz"
+  },
+  {
+   "unlowerable": [],
+   "kept": {},
+   "file": 37,
+   "proven_instructions": 0,
+   "tables": 0,
+   "roots": {
+    "call": 0
+   },
+   "anomalies": {},
+   "edit_count": 0,
+   "unproven_count": 0,
+   "edits_by_evidence": {},
+   "address": "0x2117e4000",
+   "size": 573440,
+   "result_file": "island-2117e4000.npz"
+  },
+  {
+   "unlowerable": [],
+   "kept": {},
+   "file": 39,
+   "proven_instructions": 0,
+   "tables": 0,
+   "roots": {
+    "call": 0
+   },
+   "anomalies": {},
+   "edit_count": 0,
+   "unproven_count": 0,
+   "edits_by_evidence": {},
+   "address": "0x218620000",
+   "size": 163840,
+   "result_file": "island-218620000.npz"
+  },
+  {
+   "unlowerable": [],
+   "kept": {},
+   "file": 41,
+   "proven_instructions": 0,
+   "tables": 0,
+   "roots": {
+    "call": 0
+   },
+   "anomalies": {},
+   "edit_count": 0,
+   "unproven_count": 0,
+   "edits_by_evidence": {},
+   "address": "0x21f410000",
+   "size": 540672,
+   "result_file": "island-21f410000.npz"
+  },
+  {
+   "unlowerable": [],
+   "kept": {},
+   "file": 43,
+   "proven_instructions": 0,
+   "tables": 0,
+   "roots": {
+    "call": 0
+   },
+   "anomalies": {},
+   "edit_count": 0,
+   "unproven_count": 0,
+   "edits_by_evidence": {},
+   "address": "0x2262a0000",
+   "size": 688128,
+   "result_file": "island-2262a0000.npz"
+  },
+  {
+   "unlowerable": [],
+   "kept": {},
+   "file": 45,
+   "proven_instructions": 0,
+   "tables": 0,
+   "roots": {
+    "call": 0
+   },
+   "anomalies": {},
+   "edit_count": 0,
+   "unproven_count": 0,
+   "edits_by_evidence": {},
+   "address": "0x22c7f8000",
+   "size": 737280,
+   "result_file": "island-22c7f8000.npz"
+  },
+  {
+   "unlowerable": [],
+   "kept": {},
+   "file": 47,
+   "proven_instructions": 0,
+   "tables": 0,
+   "roots": {
+    "call": 0
+   },
+   "anomalies": {},
+   "edit_count": 0,
+   "unproven_count": 0,
+   "edits_by_evidence": {},
+   "address": "0x233444000",
+   "size": 622592,
+   "result_file": "island-233444000.npz"
+  },
+  {
+   "unlowerable": [],
+   "kept": {},
+   "file": 49,
+   "proven_instructions": 0,
+   "tables": 0,
+   "roots": {
+    "call": 0
+   },
+   "anomalies": {},
+   "edit_count": 0,
+   "unproven_count": 0,
+   "edits_by_evidence": {},
+   "address": "0x23a148000",
+   "size": 720896,
+   "result_file": "island-23a148000.npz"
+  },
+  {
+   "unlowerable": [],
+   "kept": {},
+   "file": 51,
+   "proven_instructions": 0,
+   "tables": 0,
+   "roots": {
+    "call": 0
+   },
+   "anomalies": {},
+   "edit_count": 0,
+   "unproven_count": 0,
+   "edits_by_evidence": {},
+   "address": "0x240e00000",
+   "size": 491520,
+   "result_file": "island-240e00000.npz"
+  },
+  {
+   "unlowerable": [],
+   "kept": {},
+   "file": 53,
+   "proven_instructions": 0,
+   "tables": 0,
+   "roots": {
+    "call": 0
+   },
+   "anomalies": {},
+   "edit_count": 0,
+   "unproven_count": 0,
+   "edits_by_evidence": {},
+   "address": "0x247ce4000",
+   "size": 884736,
+   "result_file": "island-247ce4000.npz"
+  },
+  {
+   "unlowerable": [],
+   "kept": {},
+   "file": 55,
+   "proven_instructions": 0,
+   "tables": 0,
+   "roots": {
+    "call": 0
+   },
+   "anomalies": {},
+   "edit_count": 0,
+   "unproven_count": 0,
+   "edits_by_evidence": {},
+   "address": "0x24e2e8000",
+   "size": 770048,
+   "result_file": "island-24e2e8000.npz"
+  },
+  {
+   "unlowerable": [],
+   "kept": {},
+   "file": 57,
+   "proven_instructions": 0,
+   "tables": 0,
+   "roots": {
+    "call": 0
+   },
+   "anomalies": {},
+   "edit_count": 0,
+   "unproven_count": 0,
+   "edits_by_evidence": {},
+   "address": "0x2546a0000",
+   "size": 786432,
+   "result_file": "island-2546a0000.npz"
+  },
+  {
+   "unlowerable": [],
+   "kept": {},
+   "file": 59,
+   "proven_instructions": 0,
+   "tables": 0,
+   "roots": {
+    "call": 0
+   },
+   "anomalies": {},
+   "edit_count": 0,
+   "unproven_count": 0,
+   "edits_by_evidence": {},
+   "address": "0x25b1e8000",
+   "size": 557056,
+   "result_file": "island-25b1e8000.npz"
+  },
+  {
+   "unlowerable": [],
+   "kept": {},
+   "file": 61,
+   "proven_instructions": 0,
+   "tables": 0,
+   "roots": {
+    "call": 0
+   },
+   "anomalies": {},
+   "edit_count": 0,
+   "unproven_count": 0,
+   "edits_by_evidence": {},
+   "address": "0x2620c4000",
+   "size": 557056,
+   "result_file": "island-2620c4000.npz"
+  },
+  {
+   "unlowerable": [],
+   "kept": {},
+   "file": 63,
+   "proven_instructions": 0,
+   "tables": 0,
+   "roots": {
+    "call": 0
+   },
+   "anomalies": {},
+   "edit_count": 0,
+   "unproven_count": 0,
+   "edits_by_evidence": {},
+   "address": "0x268f90000",
+   "size": 819200,
+   "result_file": "island-268f90000.npz"
+  },
+  {
+   "unlowerable": [],
+   "kept": {},
+   "file": 65,
+   "proven_instructions": 0,
+   "tables": 0,
+   "roots": {
+    "call": 0
+   },
+   "anomalies": {},
+   "edit_count": 0,
+   "unproven_count": 0,
+   "edits_by_evidence": {},
+   "address": "0x26fadc000",
+   "size": 638976,
+   "result_file": "island-26fadc000.npz"
+  },
+  {
+   "unlowerable": [],
+   "kept": {},
+   "file": 67,
+   "proven_instructions": 0,
+   "tables": 0,
+   "roots": {
+    "call": 0
+   },
+   "anomalies": {},
+   "edit_count": 0,
+   "unproven_count": 0,
+   "edits_by_evidence": {},
+   "address": "0x276974000",
+   "size": 966656,
+   "result_file": "island-276974000.npz"
+  },
+  {
+   "unlowerable": [],
+   "kept": {},
+   "file": 69,
+   "proven_instructions": 0,
+   "tables": 0,
+   "roots": {
+    "call": 0
+   },
+   "anomalies": {},
+   "edit_count": 0,
+   "unproven_count": 0,
+   "edits_by_evidence": {},
+   "address": "0x278344000",
+   "size": 229376,
+   "result_file": "island-278344000.npz"
+  },
+  {
+   "unlowerable": [],
+   "kept": {},
+   "file": 74,
+   "proven_instructions": 0,
+   "tables": 0,
+   "roots": {
+    "call": 0
+   },
+   "anomalies": {},
+   "edit_count": 0,
+   "unproven_count": 21935,
+   "edits_by_evidence": {},
+   "address": "0x29bc98000",
+   "size": 507904,
+   "result_file": "island-29bc98000.npz"
+  },
+  {
+   "unlowerable": [],
+   "kept": {},
+   "file": 76,
+   "proven_instructions": 0,
+   "tables": 0,
+   "roots": {
+    "call": 0
+   },
+   "anomalies": {},
+   "edit_count": 0,
+   "unproven_count": 22750,
+   "edits_by_evidence": {},
+   "address": "0x2a2a28000",
+   "size": 638976,
+   "result_file": "island-2a2a28000.npz"
+  },
+  {
+   "unlowerable": [],
+   "kept": {},
+   "file": 78,
+   "proven_instructions": 213,
+   "tables": 0,
+   "roots": {
+    "call": 61
+   },
+   "anomalies": {},
+   "edit_count": 30,
+   "unproven_count": 32581,
+   "edits_by_evidence": {
+    "call": 30
+   },
+   "address": "0x2a9954000",
+   "size": 884736,
+   "result_file": "island-2a9954000.npz"
+  },
+  {
+   "unlowerable": [],
+   "kept": {},
+   "file": 80,
+   "proven_instructions": 0,
+   "tables": 0,
+   "roots": {
+    "call": 0
+   },
+   "anomalies": {},
+   "edit_count": 0,
+   "unproven_count": 27161,
+   "edits_by_evidence": {},
+   "address": "0x2ada84000",
+   "size": 622592,
+   "result_file": "island-2ada84000.npz"
+  }
+ ],
+ "totals": {
+  "edits": 103,
+  "unproven": 108135,
+  "unlowerable": 0,
+  "edits:unwind": 12,
+  "edits:stub": 61,
+  "edits:call": 30
+ }
+}

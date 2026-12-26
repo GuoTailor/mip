@@ -98,11 +98,11 @@ def phone(script, binary=False):
     r = subprocess.run(['adb', 'shell', 'su -c sh'], input=script.encode(), capture_output=True, timeout=3600)
     if r.returncode != 0:
         raise Refused('the phone said %d: %s' % (r.returncode, (r.stdout + r.stderr).decode(errors='replace')[-400:]))
-    return r.stdout if binary else r.stdout.decode(errors='replace')
+    return r.stdout if binary else r.stdout.decode(errors='replace').replace('\r\n', '\n')
 
 
 def phone_bytes(command):
-    r = subprocess.run(['adb', 'exec-out', 'su -c "%s"' % command], capture_output=True, timeout=600)
+    r = subprocess.run(['adb', 'exec-out', 'su -c "stty -onlcr 2>/dev/null; %s"' % command], capture_output=True, timeout=600)
     if r.returncode != 0:
         raise Refused('reading from the phone: exit %d' % r.returncode)
     return r.stdout

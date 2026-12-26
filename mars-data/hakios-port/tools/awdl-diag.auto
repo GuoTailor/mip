@@ -1,0 +1,6 @@
+wait-log 120 bt-uart: identification complete
+wait 15
+wait 10
+log diag
+battery 10
+stop

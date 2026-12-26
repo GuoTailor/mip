@@ -458,61 +458,68 @@ static bool park_wanted;
  * before). With cpufreq=1 every group was raised to its top row and kept there: idle cores too stood at the top
  * row's voltage, and the SoC ran at 81-86 C on rc.jobs.fps (its thermal lines, logs/140658-run.log), where its
  * own limits hardware held the big cores to 2131 of 2400 MHz and the prime to 2208. Now, at every look (PARK_MS),
- * each group the kernel has all of is set to the lowest row of its table that covers what its busiest core did
- * at the speed it had, with GOV_HEADROOM_PCT to spare: up at once, to the top at once from GOV_UP_BUSY, and down
- * only after GOV_DOWN_LOOKS looks wanted it, to the most any of them wanted. A group with a core the kernel has
- * not got -- the small one, whose core 0 is the loader's, serving the flash while the kernel runs -- stays at
- * its top row. Not with thermal=2, which holds the rows back itself. At the run's end every group is put back
- * at its top row (hakios_ddr_quiesce, on every way back).
+ * each group with a core of ours is set to the lowest row of its table that covers what its busiest core did
+ * at the speed it had, with GOV_HEADROOM_PCT to spare: up at once to the row that covers the load, and down
+ * only after GOV_DOWN_LOOKS looks wanted it, to the most any of them wanted. The busy share is smoothed over
+ * GOV_BUSY_SHIFT looks (1/8 of it the newest): a background burst of tens of milliseconds no longer climbed a
+ * group to its top row and back (on a still screen the groups spent a fifth of the time at the top rows and the
+ * phone drew ~0.4 A from USB), while sustained load still climbs, and a touch or animation has its own floors
+ * (below) that do not wait for the average. With thermal=2 the limiter's
+ * per-group cap (hakios_thermal_cap_row) bounds the top the governor may ask for, so the load governor keeps
+ * working under the thermal cap instead of being switched off. At the run's end every group is put back at its
+ * top row (hakios_ddr_quiesce, on every way back).
  */
 #define GOV_HEADROOM_PCT        125
-#define GOV_UP_BUSY             90
+#define GOV_BUSY_SHIFT          3               /* the busy share's smoothing: (15/16 old + 1/16 new) at 4, (7/8 + 1/8) at 3 */
 #define GOV_DOWN_LOOKS          4
 #define GOV_ROWS                40
 /*
- * And while the interface moves -- a finger on the screen, or a frame shown (hakios_cpufreq_hint(): the touch driver's
- * samples, the display's swaps) in the last GOV_HINT_MS -- no governed group below GOV_HINT_PCT of its top speed. By
- * load alone a frame's work came in bursts of a few milliseconds every 8.3, half the look busy or less, and the governor
- * held the big cores at 691-806 MHz between gestures and well into each: on the home screen's pages a frame in six
- * came 26 ms or more after the one before, the cores' rows at the bottom in the thermal lines of those seconds
- * (tour warm2, 25.11). Up at the next look (PARK_MS) after the hint, down as before once the hints stop.
+ * And while the interface moves -- a finger on the screen, or a frame shown -- no governed group below a floor.
+ * The two are kept apart: a touch (hakios_cpufreq_hint(): the touch driver's samples) lifts every group to its
+ * top speed for GOV_HINT_MS, while a frame shown (hakios_cpufreq_frame_hint(): the display's swaps) only lifts
+ * them to GOV_FRAME_PCT of their top for GOV_FRAME_MS. The desktop's own 10 Hz clock used to count as a frame
+ * and, at the old single 100 % floor, held every group at the top row while the phone sat still.
  */
 #define GOV_HINT_MS             200
-/*
- * The top speed itself: the Control Center opened and closed for 120 s, the floor changed every 10 s in the same boot
- * (sysctl, tour govab, 27.11): at 100 % 62.1 frames a second and 11 seconds of 41 under 55; at 80 % 59.9 and 19 of 52 --
- * SpringBoard's main thread works the whole of each frame of the opening (19-20 ms of every 20) and goes as fast as its
- * core. The panel's thermal limits (LMh) still have the last word on a hot phone.
- */
 #define GOV_HINT_PCT            100
-/* (boot-arg gov_hint_pct=N and sysctl kern.hakios.gov_hint_pct: another floor while the interface moves, 0 to 100 -- for
- * an A/B in one boot, the governor taking a change at its next look) */
-static uint32_t gov_hint_pct = GOV_HINT_PCT;
+#define GOV_FRAME_MS            60
+#define GOV_FRAME_GAP_MS        50      /* frames this far apart or closer (20 a second) are an animation; a 10 Hz clock's are not */
+#define GOV_FRAME_PCT           60
+/* (boot-arg gov_hint_pct=N / gov_frame_pct=N and the sysctls of the same names: another floor while touching /
+ * on a frame, 0 to 100 -- for an A/B in one boot, the governor taking a change at its next look) */
+static uint32_t gov_hint_pct = GOV_HINT_PCT, gov_frame_pct = GOV_FRAME_PCT;
 SYSCTL_DECL(_kern_hakios);
 SYSCTL_UINT(_kern_hakios, OID_AUTO, gov_hint_pct, CTLFLAG_RW | CTLFLAG_LOCKED, &gov_hint_pct, 0,
-    "the governed groups' floor while the interface moves, in % of their top speed");
-static uint64_t gov_hint_at;            /* mach_absolute_time() of the last hint */
-static uint64_t gov_hint_span;          /* GOV_HINT_MS in absolute time */
+    "the governed groups' floor while touching, in % of their top speed");
+SYSCTL_UINT(_kern_hakios, OID_AUTO, gov_frame_pct, CTLFLAG_RW | CTLFLAG_LOCKED, &gov_frame_pct, 0,
+    "the governed groups' floor for a frame shown, in % of their top speed");
+static uint64_t gov_hint_at, gov_hint_span;     /* the last touch hint, and GOV_HINT_MS in absolute time */
+static uint64_t gov_frame_at, gov_frame_span;   /* the last frame hint, and GOV_FRAME_MS in absolute time */
+static uint64_t gov_frame_last, gov_frame_gap;  /* the previous frame's time, and GOV_FRAME_GAP_MS in absolute time */
 static uint32_t gov_hinted;             /* looks under a hint since the last line in the log */
 static struct gov_group {
 	vm_offset_t base;               /* 0: not governed */
-	uint32_t rows, khz[GOV_ROWS], top, row, down_looks, down_most;
+	uint32_t rows, khz[GOV_ROWS], top, row, down_looks, down_most, busy;
 	uint32_t cores;                 /* the kernel's cores in it, by cpu number */
-	uint32_t hint_row;              /* the lowest row while the interface moves (gov_hint_pct) */
-	uint32_t hint_pct;              /* ...for that floor */
+	uint32_t touch_row, touch_pct;  /* the lowest row while touching (gov_hint_pct) */
+	uint32_t frame_row, frame_pct;  /* ... and for a frame shown (gov_frame_pct) */
 	uint64_t looks_at[GOV_ROWS];    /* (for the log: how many looks at each row) */
 } gov[CPUFREQ_GROUPS];
 static bool gov_on;
+extern uint32_t hakios_thermal_cap_row(uint32_t domain);        /* board/thermal.c: UINT32_MAX when not held back */
 
-/* the lowest row of G at gov_hint_pct of its top speed or more */
+/* the lowest rows of G at the touch and frame floors of its top speed or more */
 static void
-gov_hint_row(struct gov_group *g)
+gov_hint_rows(struct gov_group *g)
 {
-	const uint32_t pct = MIN(gov_hint_pct, 100u);
+	const uint32_t tp = MIN(gov_hint_pct, 100u), fp = MIN(gov_frame_pct, 100u);
 
-	for (g->hint_row = 0; g->hint_row < g->top && g->khz[g->hint_row] < g->khz[g->top] / 100 * pct; g->hint_row++) {
+	for (g->touch_row = 0; g->touch_row < g->top && g->khz[g->touch_row] < g->khz[g->top] / 100 * tp; g->touch_row++) {
 	}
-	g->hint_pct = pct;
+	for (g->frame_row = 0; g->frame_row < g->top && g->khz[g->frame_row] < g->khz[g->top] / 100 * fp; g->frame_row++) {
+	}
+	g->touch_pct = tp;
+	g->frame_pct = fp;
 }
 
 static void
@@ -524,18 +531,17 @@ gov_set(struct gov_group *g, uint32_t row)
 	}
 }
 
-/* the groups the kernel has every core of: their tables, and the governor on (cpufreq=1 has raised them) */
+/* the groups with a core of ours: their tables, and the governor on (cpufreq=1 has raised them) */
 static void
 gov_start(void)
 {
 	const ml_topology_info_t *topology = ml_get_topology_info();
 	const struct hakios_board *board = hakios_board();
-	uint32_t on = 1, thermal = 1, had[CPUFREQ_GROUPS] = { 0 };
+	uint32_t on = 1, had[CPUFREQ_GROUPS] = { 0 };
 
 	PE_parse_boot_argn("cpu_gov", &on, sizeof(on));
-	PE_parse_boot_argn("thermal", &thermal, sizeof(thermal));
-	if (!on || thermal >= 2) {
-		printf("cpufreq: every group at its top row (%s)\n", !on ? "cpu_gov=0" : "thermal=2 holds them back itself");
+	if (!on) {
+		tell("cpufreq: every group at its top row (cpu_gov=0)\n");
 		return;
 	}
 	for (unsigned int i = 0; i < topology->num_cpus && i < 32; i++) {
@@ -546,12 +552,16 @@ gov_start(void)
 			had[d]++;
 		}
 	}
+	PE_parse_boot_argn("gov_hint_pct", &gov_hint_pct, sizeof(gov_hint_pct));
+	PE_parse_boot_argn("gov_frame_pct", &gov_frame_pct, sizeof(gov_frame_pct));
 	for (uint32_t d = 0; d < CPUFREQ_GROUPS; d++) {
 		struct gov_group *g = &gov[d];
 		uint32_t top_khz = 0;
+		char table[220];
+		int used = 0;
 
-		if (had[d] == 0 || had[d] != board->cpufreq.domain_cores[d]) {
-			continue;               /* (none of ours, or a core of the loader's in it) */
+		if (had[d] == 0 || board->cpufreq.domain_cores[d] == 0) {
+			continue;               /* (none of ours) */
 		}
 		g->base = domain_map(d);
 		if (g->base == 0) {
@@ -565,36 +575,59 @@ gov_start(void)
 			}
 			g->khz[row] = top_khz = khz;
 			g->rows = row + 1;
+			if (used < (int)sizeof(table) - 16) {
+				used += snprintf(table + used, sizeof(table) - (size_t)used, "%s%u:%u", row ? " " : "", row, khz / 1000);
+			}
 		}
 		g->top = g->rows - 1;
-		PE_parse_boot_argn("gov_hint_pct", &gov_hint_pct, sizeof(gov_hint_pct));
-		gov_hint_row(g);
+		gov_hint_rows(g);
 		/* (an index into khz[] and looks_at[]: never past the table, whatever the register reads; Linux bounds it too) */
 		g->row = MIN(rd(g->base + layout->perf_state), g->top);
 		gov_on = true;
-		printf("cpufreq: group %u (cores %#x) by its load: %u rows, %u to %u MHz; %u MHz at least while the interface moves\n", d,
-		    g->cores, g->rows, g->khz[0] / 1000, g->khz[g->top] / 1000, g->khz[g->hint_row] / 1000);
+		tell("cpufreq: group %u (%u of our cores) by its load: %u rows, %u to %u MHz; %u MHz touching, %u MHz on frames\n", d,
+		    had[d], g->rows, g->khz[0] / 1000, g->khz[g->top] / 1000, g->khz[g->touch_row] / 1000,
+		    g->khz[g->frame_row] / 1000);
+		tell("cpufreq: group %u table (row:MHz): %s\n", d, table);
 	}
 }
 
-/* The interface moves: a touch sample, a frame shown (see GOV_HINT_MS). Any context but an interrupt's; cheap. */
+/* The interface moves: a touch sample (see GOV_HINT_MS). Any context but an interrupt's; cheap. */
 void
 hakios_cpufreq_hint(void)
 {
 	os_atomic_store(&gov_hint_at, mach_absolute_time(), relaxed);
 }
 
+/* A frame was shown (see GOV_FRAME_MS): a lower floor than a touch, so an idle clock does not hold the top. Only
+ * frames close enough together to be an animation raise it: the desktop's 10 Hz clock (one frame every 100 ms) is
+ * not one, and at 60 ms a hint it kept the groups at the frame floor most of the time on a still screen. */
+void
+hakios_cpufreq_frame_hint(void)
+{
+	uint64_t now = mach_absolute_time();
+	uint64_t last = os_atomic_load(&gov_frame_last, relaxed);
+	uint64_t gap = os_atomic_load(&gov_frame_gap, relaxed);
+
+	os_atomic_store(&gov_frame_last, now, relaxed);
+	if (last != 0 && now > last && now - last <= gap) {
+		os_atomic_store(&gov_frame_at, now, relaxed);
+	}
+}
+
 /* a look: BUSY the share of the last look each core was busy, in percent */
 static void
 gov_look(const uint32_t *busy)
 {
-	const uint64_t hint = os_atomic_load(&gov_hint_at, relaxed);
-	const bool moving = hint != 0 && mach_absolute_time() - hint < gov_hint_span;
+	const uint64_t now = mach_absolute_time();
+	const uint64_t touch = os_atomic_load(&gov_hint_at, relaxed), frame = os_atomic_load(&gov_frame_at, relaxed);
+	const bool touching = touch != 0 && now - touch < gov_hint_span;
+	const bool framing = frame != 0 && now - frame < gov_frame_span;
+	const bool moving = touching || framing;
 
 	gov_hinted += moving;
 	for (uint32_t d = 0; d < CPUFREQ_GROUPS; d++) {
 		struct gov_group *g = &gov[d];
-		uint32_t most = 0, want, need;
+		uint32_t most = 0, want, need, floor_row, cap;
 
 		if (g->base == 0) {
 			continue;
@@ -604,18 +637,22 @@ gov_look(const uint32_t *busy)
 				most = MAX(most, busy[i]);
 			}
 		}
+		g->busy = ((g->busy << GOV_BUSY_SHIFT) - g->busy + most) >> GOV_BUSY_SHIFT;
+		most = g->busy;
 		/* what the busiest core did, at the speed it had, with room to spare */
 		need = (uint32_t)((uint64_t)g->khz[g->row] * most * GOV_HEADROOM_PCT / 10000);
 		for (want = 0; want < g->top && g->khz[want] < need; want++) {
 		}
-		if (most >= GOV_UP_BUSY) {
-			want = g->top;
+		if (g->touch_pct != MIN(gov_hint_pct, 100u) || g->frame_pct != MIN(gov_frame_pct, 100u)) {
+			gov_hint_rows(g);
 		}
-		if (g->hint_pct != MIN(gov_hint_pct, 100u)) {
-			gov_hint_row(g);
+		floor_row = touching ? g->touch_row : framing ? g->frame_row : 0;
+		if (want < floor_row) {
+			want = floor_row;
 		}
-		if (moving && want < g->hint_row) {
-			want = g->hint_row;
+		cap = hakios_thermal_cap_row(d);
+		if (cap != UINT32_MAX && want > cap) {
+			want = cap;
 		}
 		if (want >= g->row) {
 			gov_set(g, want);
@@ -645,6 +682,80 @@ gov_quiesce(void)
 	gov_on = false;
 }
 
+/*
+ * The frequency policies Darwin's / Linux's cpufreq names policy0, policy4 and policy7 are the three
+ * EPSS groups (four small cores, three big, one prime). Read from the hardware on each ask, so the
+ * values are the same whether the load governor, the thermal limiter or nothing at all set the row.
+ */
+enum { POLICY_MHZ, POLICY_MIN, POLICY_MAX, POLICY_ROWS, POLICY_CORES };
+static int
+policy_sysctl SYSCTL_HANDLER_ARGS
+{
+	uint32_t d = (uint32_t)(uintptr_t)arg1, field = (uint32_t)arg2, v = 0;
+	const struct hakios_board *board = hakios_board();
+	int value;
+
+	if (d < CPUFREQ_GROUPS && board != NULL && board->cpufreq.domain_cores[d] != 0) {
+		if (field == POLICY_CORES) {
+			const ml_topology_info_t *topology = ml_get_topology_info();
+
+			for (unsigned int i = 0; i < topology->num_cpus && i < 32; i++) {
+				if (domain_of(topology->cpus[i].phys_id) == (int)d) {
+					v++;
+				}
+			}
+		} else {
+			vm_offset_t base = domain_map(d);
+
+			if (base != 0) {
+				uint32_t top = 0, top_khz = 0, rows = 0, r;
+
+				for (r = 0; r < CPUFREQ_HW_ROWS; r++) {
+					uint32_t khz = cpufreq_hw_khz(rd(base + cpufreq_hw_row(layout, r)));
+
+					if (r > 0 && khz <= top_khz) {
+						break;
+					}
+					top = r;
+					top_khz = khz;
+					rows = r + 1;
+				}
+				if (field == POLICY_ROWS) {
+					v = rows;
+				} else if (field == POLICY_MAX) {
+					v = top_khz / 1000;
+				} else if (field == POLICY_MIN) {
+					v = cpufreq_hw_khz(rd(base + cpufreq_hw_row(layout, 0))) / 1000;
+				} else {
+					uint32_t row = MIN(rd(base + layout->perf_state), top);
+
+					v = cpufreq_hw_khz(rd(base + cpufreq_hw_row(layout, row))) / 1000;
+				}
+			}
+		}
+	}
+	value = (int)v;
+	return sysctl_io_number(req, value, sizeof(value), &value, NULL);
+}
+#define POLICY_SYSCTL(name, d, field, descr) \
+	SYSCTL_PROC(_kern_hakios, OID_AUTO, name, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED, (void *)(uintptr_t)(d), (field), \
+	    policy_sysctl, "I", descr)
+POLICY_SYSCTL(policy0_mhz, 0, POLICY_MHZ, "CPU policy0 (small cores) frequency now, MHz");
+POLICY_SYSCTL(policy0_min_mhz, 0, POLICY_MIN, "CPU policy0 lowest step, MHz");
+POLICY_SYSCTL(policy0_max_mhz, 0, POLICY_MAX, "CPU policy0 highest step, MHz");
+POLICY_SYSCTL(policy0_rows, 0, POLICY_ROWS, "CPU policy0 steps in its table");
+POLICY_SYSCTL(policy0_cores, 0, POLICY_CORES, "CPU policy0 cores the kernel runs");
+POLICY_SYSCTL(policy4_mhz, 1, POLICY_MHZ, "CPU policy4 (big cores) frequency now, MHz");
+POLICY_SYSCTL(policy4_min_mhz, 1, POLICY_MIN, "CPU policy4 lowest step, MHz");
+POLICY_SYSCTL(policy4_max_mhz, 1, POLICY_MAX, "CPU policy4 highest step, MHz");
+POLICY_SYSCTL(policy4_rows, 1, POLICY_ROWS, "CPU policy4 steps in its table");
+POLICY_SYSCTL(policy4_cores, 1, POLICY_CORES, "CPU policy4 cores the kernel runs");
+POLICY_SYSCTL(policy7_mhz, 2, POLICY_MHZ, "CPU policy7 (prime core) frequency now, MHz");
+POLICY_SYSCTL(policy7_min_mhz, 2, POLICY_MIN, "CPU policy7 lowest step, MHz");
+POLICY_SYSCTL(policy7_max_mhz, 2, POLICY_MAX, "CPU policy7 highest step, MHz");
+POLICY_SYSCTL(policy7_rows, 2, POLICY_ROWS, "CPU policy7 steps in its table");
+POLICY_SYSCTL(policy7_cores, 2, POLICY_CORES, "CPU policy7 cores the kernel runs");
+
 static void
 park_thread(void *arg __unused, wait_result_t wr __unused)
 {
@@ -666,6 +777,8 @@ park_thread(void *arg __unused, wait_result_t wr __unused)
 	}
 	nanoseconds_to_absolutetime(10 * NSEC_PER_SEC, &ten);
 	nanoseconds_to_absolutetime(GOV_HINT_MS * NSEC_PER_MSEC, &gov_hint_span);
+	nanoseconds_to_absolutetime(GOV_FRAME_MS * NSEC_PER_MSEC, &gov_frame_span);
+	nanoseconds_to_absolutetime(GOV_FRAME_GAP_MS * NSEC_PER_MSEC, &gov_frame_gap);
 	parked = parking;
 	if (parking) {
 		sched_perfcontrol_update_recommended_cores(big);
@@ -712,7 +825,7 @@ park_thread(void *arg __unused, wait_result_t wr __unused)
 			}
 		}
 		if (now - said >= ten) {
-			char rows[96] = "";
+			char rows[256] = "";
 			size_t at = 0;
 
 			/* (and how many looks each governed group spent at each row, its top last: "g1 0:12 7:30 ...") */

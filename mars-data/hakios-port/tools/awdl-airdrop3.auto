@@ -1,0 +1,25 @@
+wait-log 180 bt-uart: identification complete
+wait 15
+cmd button home
+wait 1
+cmd swipe 0.85 0.005 0.85 0.5 300
+wait 2
+cmd hold 0.30 0.235 800
+wait 2
+cmd tap 0.71 0.50
+wait 3
+shot bt_on
+cmd tap 0.71 0.31
+wait 1
+cmd tap 0.55 0.343
+wait 4
+shot cc5
+wait 25
+shot cc6
+cmd ps
+cmd grep /private/var/tmp/oslog-boot.txt AirDrop|advertise|advertiser 64000000 80
+cmd grep /private/var/tmp/oslog-boot.txt _airdrop|AWDLBrowse|SFAirDrop 64000000 80
+cmd grep /private/var/tmp/oslog-boot.txt sharingd 64000000 80
+log airdrop
+battery 5
+stop

@@ -1,0 +1,40 @@
+--- a/sys/compat/linuxkpi/common/include/linux/rwlock.h
++++ b/sys/compat/linuxkpi/common/include/linux/rwlock.h
+@@ -36,14 +36,25 @@
+ 
+ typedef struct rwlock rwlock_t;
+ 
+-#define	read_lock(_l)		rw_rlock(_l)
+-#define	write_lock(_l)		rw_wlock(_l)
+-#define	read_unlock(_l)		rw_runlock(_l)
+-#define	write_unlock(_l)	rw_wunlock(_l)
++/* kernel/lx/src/lx_base.c: its own reader/writer lock on the word FreeBSD's rwlock holds */
++void	lx_rw_init(struct rwlock *);
++void	lx_rw_rlock(struct rwlock *);
++void	lx_rw_runlock(struct rwlock *);
++void	lx_rw_wlock(struct rwlock *);
++void	lx_rw_wunlock(struct rwlock *);
++
++#define	read_lock(_l)		lx_rw_rlock(_l)
++#define	write_lock(_l)		lx_rw_wlock(_l)
++#define	read_unlock(_l)		lx_rw_runlock(_l)
++#define	write_unlock(_l)	lx_rw_wunlock(_l)
+ #define	read_lock_irq(lock)	read_lock((lock))
+ #define	read_unlock_irq(lock)	read_unlock((lock))
+ #define	write_lock_irq(lock)	write_lock((lock))
+ #define	write_unlock_irq(lock)	write_unlock((lock))
++#define	read_lock_bh(lock)	read_lock((lock))
++#define	read_unlock_bh(lock)	read_unlock((lock))
++#define	write_lock_bh(lock)	write_lock((lock))
++#define	write_unlock_bh(lock)	write_unlock((lock))
+ #define	read_lock_irqsave(lock, flags)					\
+     do {(flags) = 0; read_lock(lock); } while (0)
+ #define	write_lock_irqsave(lock, flags)					\
+@@ -52,6 +63,6 @@
+     do { read_unlock(lock); } while (0)
+ #define	write_unlock_irqrestore(lock, flags)				\
+     do { write_unlock(lock); } while (0)
+-#define	rwlock_init(_l)	rw_init_flags(_l, "lnxrw", RW_NOWITNESS | RW_NEW)
++#define	rwlock_init(_l)	lx_rw_init(_l)
+ 
+ #endif	/* _LINUXKPI_LINUX_RWLOCK_H_ */

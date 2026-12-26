@@ -1,0 +1,36 @@
+# Settings -> Display & Brightness slider: the kernel keeps the level and no UI fault appears.
+wait 3
+cmd open com.apple.Preferences
+wait 8
+# Settings may restore a subpage or a scrolled position: back to the root, pull the list to the
+# top, then scroll 显示与亮度 (below the first screenful on mars) to the middle and open it.
+cmd tap 0.095 0.088
+wait 1
+cmd tap 0.095 0.088
+wait 1
+cmd drag 0.5 0.30 0.5 0.85 600 400 150
+wait 1
+cmd drag 0.5 0.30 0.5 0.85 600 400 150
+wait 1
+cmd drag 0.5 0.80 0.5 0.68 400 400 200
+wait 1
+cmd tap 0.5 0.685
+wait 5
+shot brightness-open
+cmd sysctl hw.backlight.level
+cmd drag 0.52 0.8015 0.80 0.8015 800 0 150
+wait 1
+cmd sysctl hw.backlight.level
+shot brightness-high
+cmd drag 0.80 0.8015 0.28 0.8015 800 0 150
+wait 1
+cmd sysctl hw.backlight.level
+shot brightness-low
+cmd drag 0.25 0.8015 0.555 0.8015 800 0 150
+wait 1
+cmd sysctl hw.backlight.level
+shot brightness-restored
+cmd kill Preferences
+wait 2
+log brightness
+check

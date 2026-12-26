@@ -380,9 +380,19 @@ bool encodeAny(pm4::Stream& stream, const Kernel& k, const uint32_t groups[3], u
     if (immUnits != 0 && k.immediatesOffsetVec4 + immUnits > k.constlen) {
         return refuse(why, std::string(k.name) + ": " + n(immUnits) + " vec4 of constants at " + n(k.immediatesOffsetVec4) + " run past its constlen of " + n(k.constlen));
     }
+    // the grid's short last groups (dispatchThreads:), 10 bits an axis in the work_dim driver-param word: the AIR front
+    // end's grid guard and threads_per_grid read it (air_to_nir.c). Zero for whole groups: every thread is active.
+    uint32_t workDim = 0;
+    for (int i = 0; i < 3; i++) {
+        if (bindings.grid[i] == 0) continue;
+        if (uint64_t(bindings.grid[i]) > uint64_t(groups[i]) * local[i]) {
+            return refuse(why, "a grid of " + n(bindings.grid[i]) + " threads along " + axis[i] + " past the " + n(groups[i]) + " groups of " + n(local[i]));
+        }
+        workDim |= (bindings.grid[i] % local[i]) << (10 * i);
+    }
     // struct ir3_driver_params_cs (Mesa ir3_shader.h), as Gallium's ir3_build_driver_params_cs fills it: a kernel whose
     // threadgroup size is a dispatch argument reads it from here, and reads garbage if this is left out
-    uint32_t params[16] = {groups[0], groups[1], groups[2], 3, 0, 0, 0, subgroup, local[0], local[1], local[2], log2u(subgroup), 0, 0, 0, 0};
+    uint32_t params[16] = {groups[0], groups[1], groups[2], workDim, 0, 0, 0, subgroup, local[0], local[1], local[2], log2u(subgroup), 0, 0, 0, 0};
     if (k.driverParamsOffsetVec4 >= 0 && uint32_t(k.driverParamsOffsetVec4) + 4 > k.constlen) {
         return refuse(why, std::string(k.name) + ": its driver params at vec4 " + n(uint32_t(k.driverParamsOffsetVec4)) + " run past its constlen of " + n(k.constlen));
     }

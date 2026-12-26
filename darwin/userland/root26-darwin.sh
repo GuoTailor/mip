@@ -30,6 +30,8 @@ JOBS=${JOBS-"
 	com.apple.SpringBoard
 	com.apple.wifid
 	com.apple.mobile.lockdown
+	com.apple.bluetoothd
+	com.apple.wifip2pd
 "}
 # (wifid: iOS's Wi-Fi daemon, which Settings shows Wi-Fi through; the kernel answers its Apple80211 requests,
 # bsd/dev/board/apple80211.c. Where there is no radio it starts, finds none and waits.)
@@ -52,9 +54,11 @@ done
 # what the default job list asks the network (net_test waitaddr), as the libraries are: arm64e, pacstrip
 $DYN -fobjc-arc -framework Foundation -framework SystemConfiguration -framework Network -o "$OBJ/net_test" "$US/src/net_test.m"
 pac_strip "$OBJ/net_test"
-# touches, buttons and notifications for job lists (RC_JOBS=...; usage in its source): a swipe up unlocks, as a finger does
-$DYN -o "$OBJ/rwtouch" "$US/src/rwtouch.c"
+# touches, buttons and notifications for job lists (RC_JOBS=...; usage in its source): a swipe up unlocks, as a finger does;
+# signed with battery_test's opensensitiveurl entitlement for "rwtouch url URL"
+$DYN -framework CoreFoundation -o "$OBJ/rwtouch" "$US/src/rwtouch.c"
 pac_strip "$OBJ/rwtouch"
+"$LDID" -S"$US/src/battery_test.entitlements" "$OBJ/rwtouch"
 # the read-write APFS volume tried through the system calls against a model (userland/src/apfsrw_test.c)
 $DYN -o "$OBJ/apfsrw_test" "$US/src/apfsrw_test.c"
 pac_strip "$OBJ/apfsrw_test"
@@ -93,6 +97,14 @@ pac_strip "$OBJ/oslog"
 "$LDID" -S"$RN/userland/oslog/oslog.entitlements" "$OBJ/oslog"
 
 # --- the tree ----------------------------------------------------------------------------------------
+# the empty data volume template (below) needs apfsprogs' mkapfs, which this machine may not have; keep the
+# one the last build made so a rebuild here does not lose it (a build without it silently falls back to the
+# memory filesystem for /private/var)
+saved_tmpl=
+if [ -f "$T/etc/var-apfs.tmpl" ]; then
+	saved_tmpl=$(mktemp "${TMPDIR:-/tmp}/var-apfs.tmpl.XXXXXX")
+	cp "$T/etc/var-apfs.tmpl" "$saved_tmpl"
+fi
 rm -rf "$T"
 mkdir -p "$T/sbin" "$T/bin" "$T/etc" "$T/lib" "$T/share" "$T/LaunchDaemons"
 cp "$OBJ/init" "$T/sbin/init"
@@ -112,6 +124,15 @@ for f in ${EXTRA_BIN:-}; do
 	chmod 755 "$T/bin/$(basename "$f")"
 done
 cp "$OBJ/rwtouch" "$T/bin/rwtouch"
+# TrollStore, when components/trollstore/build.sh has built it into $OBJ (preinstalled on the home screen: the
+# helper at boot copies the bundle into its MCMAppContainer and registers it with LaunchServices)
+if [ -d "$OBJ/TrollStore.app" ] && [ -f "$OBJ/trollstorehelper" ]; then
+	mkdir -p "$T/Applications"
+	cp -R "$OBJ/TrollStore.app" "$T/Applications/TrollStore.app"
+	cp "$OBJ/trollstorehelper" "$T/bin/trollstorehelper"
+	chmod -R a+rX "$T/Applications/TrollStore.app"
+	chmod 755 "$T/bin/trollstorehelper"
+fi
 cp "$OBJ/cpu_test" "$T/bin/cpu_test"
 cp "$OBJ/apfsrw_test" "$T/bin/apfsrw_test"
 "$LDID" -S "$T/bin/apfsrw_test"
@@ -174,7 +195,7 @@ python3 -c "import sys; sys.stdout.buffer.write(bytes((i*31 + (i>>8)) & 0xff for
 # the template of /private/var, which init makes at every boot; the time zone's links point at the data the
 # system ships (the template's go in a circle until the time zone daemon has run), in this machine's zone
 cp "$IOS/var.skel" "$T/etc/var.skel"
-# the empty data volume on the flash (var_apfs=1): what init writes into /dev/rufs_darwin_var the first time
+# the empty data volume on the flash (var_apfs=1): what init writes into /dev/rufs_darwin_data the first time
 # (tools/apfs/mkvarapfs.py: apfsprogs' mkapfs, the blocks it writes; MKAPFS=, or the one on the PATH). Its size is
 # darwin's from block 3145728 (board/ufs.c, UFS_VAR_FIRST) to its end, as the board's storage { } has it; VAR_BLOCKS=
 # another. A volume smaller than the stretch works, and Settings shows it as the phone's free space.
@@ -188,9 +209,13 @@ fi
 VAR_BLOCKS=${VAR_BLOCKS:-2097147}
 if [ -x "$MKAPFS" ]; then
 	python3 "$IOS_REPO/tools/apfs/mkvarapfs.py" "$T/etc/var-apfs.tmpl" "$VAR_BLOCKS" "$MKAPFS"
+elif [ -n "$saved_tmpl" ]; then
+	cp "$saved_tmpl" "$T/etc/var-apfs.tmpl"
+	echo "root26-darwin.sh: no mkapfs ($MKAPFS): kept the data volume template of the last build" >&2
 else
 	echo "root26-darwin.sh: no mkapfs ($MKAPFS): no empty data volume in the image (var_apfs=1 keeps the memory filesystem)" >&2
 fi
+if [ -n "$saved_tmpl" ]; then rm -f "$saved_tmpl"; fi
 zone=$(timedatectl show -p Timezone --value 2> /dev/null || readlink /etc/localtime 2> /dev/null | sed 's#.*/zoneinfo/##' || true)
 zone=${zone:-UTC}
 sed_inplace -e 's|^l\t/usr/share/zoneinfo\t/private/var/db/timezone/zoneinfo$|l\t/usr/share/zoneinfo.default\t/private/var/db/timezone/zoneinfo|' \
@@ -268,6 +293,14 @@ if [ -n "$BOARD" ] && [ -d "$IOS_REPO/firmware/$BOARD/fw" ]; then
 	echo "  firmware of $BOARD: $(find "$T/fw" -type f | wc -l) files"
 else
 	echo "root26-darwin.sh: no phone's firmware in the image (board: ${BOARD:-none}; firmware/BOARD/fw/): no GPU, no Wi-Fi" >&2
+fi
+# The audio DSP's image (firmware/BOARD/fw-audio-BOARD/: adsp.mdt and adsp.bNN, from the phone's own
+# /vendor/firmware_mnt/image), read by board/adsp.c (adsp=1) from /fw-audio-BOARD in this image. Left
+# compressed: the driver reads such a file out once through board/image.c, and the plain fw/ above is
+# what the 56 MB payload area of a phone's UEFI cannot hold beside it.
+if [ -n "$BOARD" ] && [ -d "$IOS_REPO/firmware/$BOARD/fw-audio-$BOARD" ]; then
+	cp -r "$IOS_REPO/firmware/$BOARD/fw-audio-$BOARD" "$T/fw-audio-$BOARD"
+	echo "  firmware of $BOARD's audio DSP: $(find "$T/fw-audio-$BOARD" -type f | wc -l) files"
 fi
 # the audio server's output device (inj26.sh): arm64e, in place of 16.5's arm64 one, which the audio server cannot load;
 # the system image links /System/Library/Audio/Plug-Ins/HAL/HakiosAudio.driver to it (mkimage26.py)
@@ -643,7 +676,7 @@ fi
 #  sets its own HOME to /usr/local/sapd-home, since the runner forces HOME=/var/mobile. The system image places
 #  sapd on the flash with SAPD_DIR, so the line is harmless when it is absent: exec fails and the store falls back.
 #  xtra_fetch waits, at a minute's pace, for the modem's GNSS receiver, which is there with modem=1 alone.)
-{ echo "/hakios/bin/var_store watch &"; echo "/var/jb/bin/sh /var/jb/prep.sh &"; [ -n "${SAPD_RC:-}" ] && echo "/usr/local/sapd >> /var/sapd.log &"; echo "/hakios/bin/xtra_fetch >> /var/xtra.log &"; cat $T/etc/rc.jobs; } > $T/etc/rc.jobs.new && mv $T/etc/rc.jobs.new $T/etc/rc.jobs
+{ echo "/hakios/bin/var_store watch &"; echo "/var/jb/bin/sh /var/jb/prep.sh &"; [ -f "$T/bin/trollstorehelper" ] && echo "/hakios/bin/trollstorehelper register-system &"; [ -n "${SAPD_RC:-}" ] && echo "/usr/local/sapd >> /var/sapd.log &"; echo "/hakios/bin/xtra_fetch >> /var/xtra.log &"; cat $T/etc/rc.jobs; } > $T/etc/rc.jobs.new && mv $T/etc/rc.jobs.new $T/etc/rc.jobs
 # The image is what somebody would be handed to run this on a second phone, and two of the things put in it
 # are secrets: the Wi-Fi network's name and passphrase, and this machine's ssh keys. One small file each in
 # an image of megabytes: said here, and the image is then readable by its owner alone.

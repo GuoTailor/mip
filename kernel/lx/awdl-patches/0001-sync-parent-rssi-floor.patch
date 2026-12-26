@@ -1,0 +1,11 @@
+--- nw_awdl_proto.h
++++ nw_awdl_proto.h
+@@ -38,7 +38,7 @@
+ #define NW_AWDL_MAX_SAME_MASTER_DIFF_US  500000u  /* Reject >500 ms same-master cross-tree outliers */
+ #define NW_AWDL_RESYNC_AHEAD_WINDOW_MS   3000u    /* frames saying we run ahead must agree this long ... */
+ #define NW_AWDL_RESYNC_AHEAD_MIN_FRAMES  8u       /* ... and this many times before the clock moves back */
+-#define NW_AWDL_SYNC_MIN_RSSI_DBM        (-65)    /* Sync parent RSSI floor */
++#define NW_AWDL_SYNC_MIN_RSSI_DBM        (-95)    /* Sync parent RSSI floor (monitor RSSI swings low) */
+ /* Diagnostic TLV omissions (find which TLV a peer's parser rejects). */
+ #define NW_AWDL_OMIT_CHANSEQ         0x01u
+ #define NW_AWDL_OMIT_ELECTION        0x02u

@@ -15,24 +15,38 @@
  */
 #include <kern/clock.h>
 #include <kern/locks.h>
+#include <kern/sched_prim.h>
 #include <kern/thread.h>
+#include <kern/thread_call.h>
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
 #include <net/bpf.h>
 #include <net/ethernet.h>
 #include <net/if.h>
+#include <net/if_dl.h>
 #include <net/if_ether.h>
 #include <net/if_media.h>
+#include <net/if_private.h>
 #include <net/if_types.h>
 #include <net/kpi_interface.h>
 #include <netinet/in.h>
 #include <pexpert/pexpert.h>
+#include <sys/errno.h>
 #include <sys/kern_event.h>
+#include <sys/kernel.h>
 #include <sys/kpi_mbuf.h>
 #include <sys/proc.h>
+#include <sys/board/input.h>
+#include <sys/board/lx.h>
 #include <sys/board/net.h>
 #include <sys/sockio.h>
 #include <sys/systm.h>
+
+#include "log.h"
+#undef printf
+#define printf hakios_say
+
+#include "awdl_services.h"
 
 extern void HakiosWLANStart(const char *interface, const uint8_t *address);  /* iokit/Kernel/BoardWLAN.cpp */
 
@@ -51,6 +65,12 @@ struct net_if {
 	} count;
 };
 static struct net_if net_ifs[HAKIOS_NET_UNITS];
+
+/* ---- awdl0: the AirDrop/AWDL interface, parent en0 (see the block before net_thread() for the rest) ---- */
+static ifnet_t awdl_ifp;
+static struct net_if awdl_net;
+static void awdl_link_state(bool up);
+static void awdl_attach(void);
 
 static inline struct net_if *
 net_if_of(ifnet_t ifp)
@@ -263,7 +283,7 @@ net_ioctl(ifnet_t ifp, u_long command, void *data)
 		break;                          /* the link hands us everything anyway */
 	default:
 		/* what Darwin's Wi-Fi side asks of a radio's interface: bsd/dev/board/apple80211.c */
-		error = n->link->wireless ? hakios_apple80211_ioctl(command, data) : EOPNOTSUPP;
+		error = n->link->wireless ? hakios_apple80211_ioctl(command, data, ifp == awdl_ifp) : EOPNOTSUPP;
 		break;
 	}
 	return error;
@@ -299,12 +319,585 @@ hakios_net_link_state_unit(unsigned unit, bool up)
 	n->up = up;
 	printf("net: en%u's link (%s) is %s\n", n->unit, n->link->name, up ? "up" : "down");
 	net_link_event(n->ifp, up ? KEV_DL_LINK_ON : KEV_DL_LINK_OFF);
+	if (unit == 0 && awdl_ifp != NULL) {
+		awdl_link_state(up);
+	}
 }
 
 void
 hakios_net_link_state(bool up)
 {
 	hakios_net_link_state_unit(0, up);
+}
+
+/* ---- awdl0: the AirDrop/AWDL interface, parent en0 ------------------------------------------------
+ *
+ * A second Ethernet-flavoured interface (IFEF_AWDL) whose 12-byte AWDL logical address is random
+ * and locally administered. IPv6 frames handed to it by the network stack wait in XNU's queue
+ * until the station thread's next dwell on a social channel, where lx_awdl_listen() takes them
+ * out through lx_os_awdl_dequeue(); frames decapsulated from 802.11 come back in through
+ * lx_os_awdl_input(). The services wifip2pd registers (Apple80211 request 120) are kept here in
+ * D2D form for exact removal and encoded to the on-air AWDL TLV layout before the driver sees
+ * them. Peers heard with sync frames are announced to IPv6 ND as reachable nodes once wifip2pd
+ * confirms them (request 415), and withdrawn when they expire or the link goes down.
+ */
+
+/* Apple80211 request 120 describes one atomic update of local service TLVs.
+ * Peer-specific queries and fragmented responses require separate handling. */
+struct awdl_service_request {
+	uint32_t version;
+	uint8_t peer[6], remove, offset;
+	uint32_t token;
+	uint16_t length, fragmented;
+};
+
+struct awdl_services {
+	unsigned length;
+	uint8_t bytes[2048];
+	uint16_t sui;
+	unsigned wire_length;
+	uint8_t wire[2048];
+};
+static struct awdl_services services;
+
+/* A radio observation and wifip2pd's POST_PRESENCE_DONE are both required.
+ * ND6ALT entries have no NUD timer, so withdraw them even if ROC stops. */
+enum { AWDL_NODES = 16 };
+static struct awdl_node {
+	uint8_t mac[ETHER_ADDR_LEN];
+	int rssi;
+	uint64_t expires;
+	bool confirmed, announced;
+} nodes[AWDL_NODES];
+static thread_call_t node_call;
+
+static uint8_t awdl_address[ETHER_ADDR_LEN];
+static mbuf_tag_id_t awdl_tag;
+static uint64_t awdl_link_since;
+static bool awdl_link_up;
+static LCK_MTX_DECLARE(awdl_lock, &net_lck_grp);
+static struct hakios_net_link awdl_link = {
+	.name = "awdl0",
+	.wireless = true,
+};
+
+static void
+awdl_clear_nodes(void)
+{
+	for (unsigned i = 0; i < AWDL_NODES; i++) {
+		nodes[i].expires = 0;
+		nodes[i].confirmed = false;
+	}
+	if (node_call != NULL) {
+		thread_call_enter(node_call);
+	}
+}
+
+static void
+awdl_notify_nodes(__unused thread_call_param_t arg, __unused thread_call_param_t ignored)
+{
+	lck_mtx_lock(&awdl_lock);
+	for (unsigned i = 0; i < AWDL_NODES; i++) {
+		struct awdl_node *node = &nodes[i];
+		if (node->expires <= mach_absolute_time()) {
+			node->confirmed = false;
+		}
+		if (node->announced != node->confirmed) {
+			struct sockaddr_dl sdl = {
+				.sdl_len = sizeof(sdl), .sdl_family = AF_LINK, .sdl_type = IFT_ETHER,
+				.sdl_index = (uint16_t)ifnet_index(awdl_ifp), .sdl_alen = ETHER_ADDR_LEN,
+			};
+			memcpy(LLADDR(&sdl), node->mac, ETHER_ADDR_LEN);
+			bool present = node->confirmed;
+			int rssi = node->rssi;
+			node->announced = present;
+			/* ND6 may release queued packets back into the interface. */
+			lck_mtx_unlock(&awdl_lock);
+			uint8_t info[48] = {};
+			int error = present ? ifnet_notice_node_presence(awdl_ifp, (struct sockaddr *)&sdl,
+			    rssi, IFNET_LQM_THRESH_UNKNOWN, IFNET_NPM_THRESH_UNKNOWN, info) :
+			    ifnet_notice_node_absence(awdl_ifp, (struct sockaddr *)&sdl);
+			printf("net: awdl0 node %s: %d\n", present ? "presence" : "absence", error);
+			lck_mtx_lock(&awdl_lock);
+			if (error && present) {
+				node->announced = node->confirmed = false;
+			}
+		}
+	}
+	/* A notification may have changed an earlier slot while unlocked. */
+	uint64_t deadline = UINT64_MAX;
+	for (unsigned i = 0; i < AWDL_NODES; i++) {
+		if (nodes[i].announced != nodes[i].confirmed) {
+			deadline = 0;
+			break;
+		}
+		if (nodes[i].announced && nodes[i].expires < deadline) {
+			deadline = nodes[i].expires;
+		}
+	}
+	if (!deadline) {
+		thread_call_enter(node_call);
+	} else if (deadline != UINT64_MAX) {
+		thread_call_enter_delayed(node_call, deadline);
+	}
+	lck_mtx_unlock(&awdl_lock);
+}
+
+void
+lx_os_awdl_seen(const unsigned char *mac, int rssi, unsigned long long until_ns)
+{
+	uint64_t expires;
+	nanoseconds_to_absolutetime(until_ns, &expires);
+	lck_mtx_lock(&awdl_lock);
+	struct awdl_node *slot = NULL;
+	for (unsigned i = 0; i < AWDL_NODES; i++) {
+		struct awdl_node *node = &nodes[i];
+		if (!memcmp(node->mac, mac, ETHER_ADDR_LEN)) {
+			slot = node;
+			break;
+		}
+		if (!node->announced && !node->confirmed && (!slot || node->expires < slot->expires)) {
+			slot = node;
+		}
+	}
+	if (slot && awdl_link_up && services.length) {
+		memcpy(slot->mac, mac, ETHER_ADDR_LEN);
+		slot->rssi = rssi;
+		slot->expires = expires;
+	}
+	lck_mtx_unlock(&awdl_lock);
+}
+
+errno_t
+hakios_awdl_presence(user_addr_t data, unsigned length)
+{
+	struct { uint32_t version; uint8_t mac[6], reserved[2]; } request;
+	if (length != sizeof(request)) {
+		return EINVAL;
+	}
+	int error = copyin(data, &request, sizeof(request));
+	if (error) {
+		return error;
+	}
+	if (request.version != 1 || (request.mac[0] & 1) || !memcmp(request.mac, awdl_address, 6)) {
+		return EINVAL;
+	}
+	error = ENOENT;
+	lck_mtx_lock(&awdl_lock);
+	for (unsigned i = 0; i < AWDL_NODES; i++) {
+		if (nodes[i].expires > mach_absolute_time() && !memcmp(nodes[i].mac, request.mac, 6)) {
+			nodes[i].confirmed = true;
+			if (node_call != NULL) {
+				thread_call_enter(node_call);
+			}
+			error = 0;
+			break;
+		}
+	}
+	lck_mtx_unlock(&awdl_lock);
+	return error;
+}
+
+bool
+hakios_awdl_requested(void)
+{
+	lck_mtx_lock(&awdl_lock);
+	bool active = awdl_link_up && services.length;
+	lck_mtx_unlock(&awdl_lock);
+	return active;
+}
+
+static unsigned
+service_size(const uint8_t *data)
+{
+	return 3u + awdl_u16(data + 1);
+}
+
+static int
+update_services(struct awdl_services *next, const uint8_t *data, unsigned length, bool remove)
+{
+	if (!length && remove) {
+		next->length = 0;
+	}
+	while (length) {
+		if (length < 3 || service_size(data) > length) {
+			return EINVAL;
+		}
+		if (*data != 1 && *data != 2 && *data != 6) {
+			return EOPNOTSUPP;
+		}
+		unsigned size = service_size(data), pos = 0;
+		while (pos < next->length) {
+			unsigned stored = service_size(next->bytes + pos);
+			if (stored == size && !memcmp(next->bytes + pos, data, size)) {
+				break;
+			}
+			pos += stored;
+		}
+		if (remove && pos < next->length) {
+			next->length -= size;
+			memmove(next->bytes + pos, next->bytes + pos + size, next->length - pos);
+		} else if (!remove && pos == next->length) {
+			if (size > sizeof(next->bytes) - pos) {
+				return ENOSPC;
+			}
+			memcpy(next->bytes + pos, data, size);
+			next->length += size;
+		}
+		length -= size;
+		data += size;
+	}
+	return 0;
+}
+
+errno_t
+hakios_awdl_services(user_addr_t data, unsigned length)
+{
+	struct awdl_service_request header;
+	if (length < sizeof(header)) {
+		return EINVAL;
+	}
+	int error = copyin(data, &header, sizeof(header));
+	if (error) {
+		return error;
+	}
+	if (header.length > length - sizeof(header) || header.length > sizeof(services.bytes)) {
+		return EINVAL;
+	}
+	static const uint8_t local[6] = {};
+	if (memcmp(header.peer, local, sizeof(local)) || header.fragmented) {
+		static unsigned awdl_refusals;
+		if (awdl_refusals++ < 16) {
+			printf("net: awdl service request refused: peer %02x:%02x:%02x:%02x:%02x:%02x, fragmented %u, "
+			    "remove %u, length %u, token %#x\n", header.peer[0], header.peer[1], header.peer[2],
+			    header.peer[3], header.peer[4], header.peer[5], header.fragmented, header.remove,
+			    header.length, header.token);
+		}
+		return EOPNOTSUPP;
+	}
+	size_t size = sizeof(services) + header.length;
+	struct awdl_services *next = kalloc_data(size, Z_WAITOK);
+	if (!next) {
+		return ENOMEM;
+	}
+	uint8_t *tlvs = (uint8_t *)(next + 1);
+	if (header.length) {
+		error = copyin(data + sizeof(header), tlvs, header.length);
+	}
+	static unsigned awdl_raw_logs;
+	if (!error && awdl_raw_logs++ < 32) {
+		printf("net: awdl service request %u bytes, remove %u, fragmented %u\n",
+		    header.length, header.remove, header.fragmented);
+		for (unsigned pos = 0; pos + 3 <= header.length && awdl_raw_logs < 32;) {
+			unsigned len = tlvs[pos + 1] | (unsigned)tlvs[pos + 2] << 8;
+			if (len > header.length - pos - 3) {
+				break;
+			}
+			char shown[160];
+			unsigned out = 0, run = 0;
+			for (unsigned i = 0; i < len && out + 2 < sizeof(shown); i++) {
+				uint8_t c = tlvs[pos + 3 + i];
+				if (c >= 32 && c < 127) {
+					run++;
+					continue;
+				}
+				if (run >= 3) {
+					unsigned begin = i - run;
+					if (out) {
+						shown[out++] = ' ';
+					}
+					for (unsigned j = 0; j < run && out + 2 < sizeof(shown); j++) {
+						shown[out++] = (char)tlvs[pos + 3 + begin + j];
+					}
+				}
+				run = 0;
+			}
+			if (run >= 3 && out + 2 < sizeof(shown)) {
+				unsigned begin = len - run;
+				if (out) {
+					shown[out++] = ' ';
+				}
+				for (unsigned j = 0; j < run && out + 2 < sizeof(shown); j++) {
+					shown[out++] = (char)tlvs[pos + 3 + begin + j];
+				}
+			}
+			shown[out] = '\0';
+			printf("net: awdl req tlv type %u len %u text '%s'\n", tlvs[pos], len, shown);
+			pos += len + 3;
+		}
+	}
+	if (!error) {
+		lck_mtx_lock(&awdl_lock);
+		*next = services;
+		error = update_services(next, tlvs, header.length, header.remove != 0);
+		if (!error && (next->length != services.length || memcmp(next->bytes, services.bytes, next->length))) {
+			/* Keep original records for exact removals. Never publish a partial update. */
+			error = awdl_encode_services(next->bytes, next->length, ++next->sui,
+			    next->wire, sizeof(next->wire), &next->wire_length);
+		}
+		if (!error) {
+			services = *next;
+			if (!services.length) {
+				awdl_clear_nodes();
+			}
+		}
+		lck_mtx_unlock(&awdl_lock);
+	}
+	kfree_data(next, size);
+	if (!error && !header.remove && header.length) {
+		hakios_sta_awdl_wake();
+	} else if (!error && header.remove) {
+		lx_os_awdl_sync(0);
+	}
+	return error;
+}
+
+unsigned
+lx_os_awdl_services(unsigned char *buffer, unsigned capacity)
+{
+	lck_mtx_lock(&awdl_lock);
+	unsigned length = services.wire_length;
+	if (length <= capacity) {
+		memcpy(buffer, services.wire, length);
+	}
+	lck_mtx_unlock(&awdl_lock);
+	return length <= capacity ? length : 0;
+}
+
+void
+lx_os_awdl_hostname(char *label, unsigned capacity)
+{
+	if (!capacity) {
+		return;
+	}
+	/* configd publishes the local DNS label as the first hostname component. */
+	lck_mtx_lock(&hostname_lock);
+	unsigned n = 0;
+	while (n < sizeof(hostname) && hostname[n] && hostname[n] != '.') {
+		n++;
+	}
+	if (n >= capacity || n == sizeof(hostname)) {
+		n = 0;
+	}
+	memcpy(label, hostname, n);
+	label[n] = '\0';
+	lck_mtx_unlock(&hostname_lock);
+}
+
+const unsigned char *
+lx_os_awdl_address(void)
+{
+	return awdl_ifp ? awdl_address : NULL;
+}
+
+static errno_t
+awdl_enqueue(ifnet_t ifp, mbuf_t packet)
+{
+	/* FQ-CoDel clears pkt_timestamp on dequeue. Preserve the dwell deadline
+	 * separately so a discovery packet cannot survive a long radio pause. */
+	void *tag;
+	uint64_t now = lx_os_nanoseconds();
+	errno_t error = ENETDOWN;
+	if (__atomic_load_n(&awdl_link_up, __ATOMIC_ACQUIRE)) {
+		error = mbuf_tag_allocate(packet, awdl_tag, 1, sizeof(uint64_t), MBUF_DONTWAIT, &tag);
+		if (!error) {
+			memcpy(tag, &now, sizeof(now));
+			return ifnet_enqueue(ifp, packet);
+		}
+	}
+	ifnet_stat_increment_out(ifp, 0, 0, 1);
+	mbuf_freem(packet);
+	return error;
+}
+
+/* Leave packets in XNU's scheduler until the radio can actually send them.
+ * Only the station thread consumes the queue, never the starter thread. */
+static void
+awdl_start(__unused ifnet_t ifp)
+{
+	hakios_sta_awdl_wake();
+}
+
+unsigned
+lx_os_awdl_dequeue(unsigned char *frame, unsigned capacity)
+{
+	ifnet_t ifp = awdl_ifp;
+	mbuf_t packet = NULL;
+	if (!ifp || !__atomic_load_n(&awdl_link_up, __ATOMIC_ACQUIRE)) {
+		return 0;
+	}
+	/* Bound work on stale frames inside the availability window. */
+	for (unsigned i = 0; i < 16 && ifnet_dequeue(ifp, &packet) == 0 && packet; i++) {
+		void *tag;
+		size_t size, length = mbuf_pkthdr_len(packet);
+		uint64_t queued;
+		if (length >= ETHER_HDR_LEN && length <= capacity && length <= HAKIOS_NET_FRAME_MAX &&
+		    !mbuf_tag_find(packet, awdl_tag, 1, &size, &tag) && size == sizeof(queued)) {
+			memcpy(&queued, tag, sizeof(queued));
+			/* A concurrent enqueue can finish after the link-down purge. */
+			if (__atomic_load_n(&awdl_link_up, __ATOMIC_ACQUIRE) &&
+			    queued >= __atomic_load_n(&awdl_link_since, __ATOMIC_ACQUIRE) &&
+			    lx_os_nanoseconds() - queued < 2 * NSEC_PER_SEC &&
+			    !mbuf_copydata(packet, 0, length, frame) && frame[12] == 0x86 && frame[13] == 0xdd) {
+				bpf_tap_out(ifp, DLT_EN10MB, packet, NULL, 0);
+				ifnet_stat_increment_out(ifp, 1, (uint32_t)length, 0);
+				mbuf_freem(packet);
+				return (unsigned)length;
+			}
+		}
+		ifnet_stat_increment_out(ifp, 0, 0, 1);
+		mbuf_freem(packet);
+	}
+	return 0;
+}
+
+static bool
+awdl_input_frame(ifnet_t ifp, const uint8_t *frame, size_t length)
+{
+	struct ifnet_stat_increment_param stats = { .packets_in = 1, .bytes_in = (uint32_t)length };
+	unsigned int chunks = 1;
+	mbuf_t packet = NULL;
+	char *header;
+
+	if (ifp == NULL || length < ETHER_HDR_LEN || length > HAKIOS_NET_FRAME_MAX ||
+	    mbuf_allocpacket(MBUF_DONTWAIT, length, &chunks, &packet) != 0) {
+		return false;
+	}
+	if (mbuf_copyback(packet, 0, length, frame, MBUF_DONTWAIT) != 0) {
+		mbuf_freem(packet);
+		return false;
+	}
+	header = mbuf_data(packet);
+	mbuf_pkthdr_setrcvif(packet, ifp);
+	mbuf_pkthdr_setheader(packet, header);
+	mbuf_pkthdr_adjustlen(packet, -ETHER_HDR_LEN);
+	mbuf_setdata(packet, header + ETHER_HDR_LEN, length - ETHER_HDR_LEN);
+	bpf_tap_in(ifp, DLT_EN10MB, packet, header, ETHER_HDR_LEN);
+	return ifnet_input(ifp, packet, &stats) == 0;
+}
+
+void
+lx_os_awdl_input(const unsigned char *frame, unsigned long length)
+{
+	if (awdl_ifp && (ifnet_flags(awdl_ifp) & IFF_RUNNING) && length >= ETHER_HDR_LEN &&
+	    frame[12] == 0x86 && frame[13] == 0xdd &&
+	    ((frame[0] & 1) || !memcmp(frame, awdl_address, ETHER_ADDR_LEN))) {
+		awdl_input_frame(awdl_ifp, frame, length);
+	}
+}
+
+static void
+awdl_link_state(bool up)
+{
+	bool changed;
+
+	lck_mtx_lock(&awdl_lock);
+	changed = up != awdl_link_up;
+	if (changed && up) {
+		__atomic_store_n(&awdl_link_since, lx_os_nanoseconds(), __ATOMIC_RELEASE);
+	}
+	if (!up) {
+		awdl_clear_nodes();
+	}
+	__atomic_store_n(&awdl_link_up, up, __ATOMIC_RELEASE);
+	awdl_net.up = up;
+	lck_mtx_unlock(&awdl_lock);
+	if (!up) {
+		ifnet_purge(awdl_ifp);
+	}
+	if (!changed) {
+		return;
+	}
+	printf("net: awdl0's link is %s\n", up ? "up" : "down");
+	net_link_event(awdl_ifp, up ? KEV_DL_LINK_ON : KEV_DL_LINK_OFF);
+	if (!up) {
+		lx_os_awdl_sync(0);
+	}
+}
+
+static void
+awdl_attach(void)
+{
+	struct ifnet_init_eparams init = {
+		.ver = IFNET_INIT_CURRENT_VERSION,
+		.len = sizeof(init),
+		.flags = IFNET_INIT_NX_NOAUTO,
+		.uniqueid = "hakios-awdl0",
+		.uniqueid_len = sizeof("hakios-awdl0") - 1,
+		.name = "awdl",
+		.unit = 0,
+		.softc = &awdl_net,
+		.family = IFNET_FAMILY_ETHERNET,
+		.subfamily = IFNET_SUBFAMILY_WIFI,
+		.type = IFT_ETHER,
+		.output = NULL,
+		.pre_enqueue = awdl_enqueue,
+		.start = awdl_start,
+		.output_sched_model = IFNET_SCHED_MODEL_NORMAL,
+		.demux = ether_demux,
+		.add_proto = ether_add_proto,
+		.del_proto = ether_del_proto,
+		.check_multi = ether_check_multi,
+		.framer_extended = ether_frameout_extended,
+		.ioctl = net_ioctl,
+		.broadcast_addr = etherbroadcastaddr,
+		.broadcast_len = ETHER_ADDR_LEN,
+	};
+	const uint32_t flags = IFEF_AWDL_MASK | IFEF_NOACKPRI;
+	ifnet_t ifp = NULL;
+	errno_t error;
+
+	if (awdl_ifp != NULL) {
+		return;
+	}
+	error = mbuf_tag_id_find("hakios.awdl", &awdl_tag);
+	if (!error) {
+		error = ifnet_allocate_extended(&init, &ifp);
+	}
+	if (error) {
+		printf("net: awdl0 allocation failed: %d\n", error);
+		return;
+	}
+	lx_os_random(awdl_address, sizeof(awdl_address));
+	awdl_address[0] = (awdl_address[0] & 0xfc) | 2;          /* locally administered, unicast */
+	awdl_net.unit = 0;
+	awdl_net.link = &awdl_link;
+	awdl_net.up = net_ifs[0].up;
+	awdl_net.ifp = ifp;
+	ifnet_set_addrlen(ifp, ETHER_ADDR_LEN);
+	ifnet_set_hdrlen(ifp, ETHER_HDR_LEN);
+	ifnet_set_mtu(ifp, ETHERMTU);
+	ifnet_set_flags(ifp, IFF_BROADCAST | IFF_MULTICAST | IFF_SIMPLEX, 0xffff);
+	error = ifnet_set_eflags(ifp, flags, flags);
+	if (!error) {
+		error = ifnet_attach(ifp, NULL);
+	}
+	if (error) {
+		printf("net: awdl0 attachment failed: %d\n", error);
+		ifnet_release(ifp);
+		awdl_net.ifp = NULL;
+		return;
+	}
+	error = ifnet_set_lladdr(ifp, awdl_address, sizeof(awdl_address));
+	if (error) {
+		printf("net: awdl0 address failed: %d\n", error);
+		ifnet_detach(ifp);
+		ifnet_release(ifp);
+		awdl_net.ifp = NULL;
+		return;
+	}
+	node_call = thread_call_allocate_with_options(awdl_notify_nodes, NULL,
+	    THREAD_CALL_PRIORITY_LOW, THREAD_CALL_OPTIONS_ONCE);
+	if (!node_call) {
+		ifnet_detach(ifp);
+		ifnet_release(ifp);
+		awdl_net.ifp = NULL;
+		return;
+	}
+	bpfattach(ifp, DLT_EN10MB, ETHER_HDR_LEN);
+	awdl_ifp = ifp;
+	HakiosWLANStart("awdl0", awdl_address);
+	printf("net: awdl0 attached, parent en0\n");
 }
 
 /* The interface's own thread: for a link that wants to be asked, and for the minute's line in the log. */
@@ -416,6 +1009,10 @@ hakios_net_attach(const struct hakios_net_link *link)
 		/* (a radio's address is the phone's own: not for the log; and Darwin's Wi-Fi side finds the interface by a service) */
 		printf("net: en%u attached on %s (a radio), link %s\n", unit, link->name, n->up ? "up" : "down");
 		HakiosWLANStart(uniqueid + 7, address);
+		if (unit == 0 && link->transmit != NULL && hakios_wifi_option("wifi_station") &&
+		    hakios_wifi_option("wifi_awdl") == 1) {
+			awdl_attach();
+		}
 	} else {
 		printf("net: en%u attached on %s, address %02x:%02x:%02x:%02x:%02x:%02x, link %s\n", unit, link->name, address[0],
 		    address[1], address[2], address[3], address[4], address[5], n->up ? "up" : "down");

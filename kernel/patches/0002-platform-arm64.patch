@@ -2393,3 +2393,27 @@ diff --git a/pexpert/pexpert/arm64/boot.h b/pexpert/pexpert/arm64/boot.h
  #define BOOT_LINE_LENGTH 1024
  
  /*
+diff --git a/osfmk/arm/cpu_common.c b/osfmk/arm/cpu_common.c
+index eadffaf..e52232a 100644
+--- a/osfmk/arm/cpu_common.c
++++ b/osfmk/arm/cpu_common.c
+@@ -850,7 +850,19 @@ slot_type(int slot_num)
+ cpu_subtype_t
+ slot_subtype(int slot_num)
+ {
++#if defined(__arm64__) && !__has_feature(ptrauth_calls)
++	/*
++	 * hakios: this port runs iOS's arm64e user space on cores without pointer authentication
++	 * (pacstrip, a64emu; bsd/dev/arm/kern_machdep.c). The subtype reported to user space --
++	 * hw.cpusubtype, host_info, processor_info -- is ARM64E, as on the iPhones the files come from:
++	 * MobileGestalt's AppMachoArchitecture (the "arm64e" capability) and with it every Control
++	 * Center module (UIRequiredDeviceCapabilities arm64e) read it. The kernel's own grading of
++	 * binaries (ml_grade_binary) still asks cpu_subtype(), which keeps its CPU_SUBTYPE_ARM64_V8.
++	 */
++	return CPU_SUBTYPE_ARM64E;
++#else
+ 	return cpu_datap(slot_num)->cpu_subtype;
++#endif
+ }
+ 
+ cpu_threadtype_t

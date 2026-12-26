@@ -1,0 +1,172 @@
+--- a/src/gallium/drivers/freedreno/a6xx/fd6_texture.h	2026-12-19 18:36:51
++++ b/src/gallium/drivers/freedreno/a6xx/fd6_texture.h	2026-12-19 18:34:56
+@@ -45,10 +45,14 @@
+ #define FD6_BORDER_COLOR_SIZE sizeof(struct fd6_bcolor_entry)
+ #define FD6_MAX_BORDER_COLORS 256
+ 
++struct fd6_state_ref;
++
+ struct fd6_sampler_stateobj {
+    struct pipe_sampler_state base;
+    uint32_t descriptor[4];
+    uint32_t seqno;
++   /* Texture-state cache entries that name this sampler; see fd6_texture.cc. */
++   struct fd6_state_ref *states;
+ };
+ 
+ static inline struct fd6_sampler_stateobj *
+@@ -60,6 +64,8 @@
+ struct fd6_pipe_sampler_view {
+    struct pipe_sampler_view base;
+    uint32_t seqno;
++   /* Texture-state cache entries that name this view; see fd6_texture.cc. */
++   struct fd6_state_ref *states;
+ 
+    /* TEX_CONST descriptor */
+    uint32_t descriptor[FDL6_TEX_CONST_DWORDS];
+@@ -97,6 +103,17 @@
+    uint16_t pad;
+ };
+ 
++struct fd6_texture_state;
++
++/* One link from a cached texture state back to a view or sampler its key names. The
++ * per-view and per-sampler lists make invalidation proportional to the entries that
++ * actually name the object instead of every entry in tex_cache. */
++struct fd6_state_ref {
++   struct fd6_state_ref *prev, *next;
++   struct fd6_state_ref **head;
++   struct fd6_texture_state *state;
++};
++
+ struct fd6_texture_state {
+    struct fd6_texture_key key;
+    struct fd_ringbuffer *stateobj;
+@@ -107,6 +124,8 @@
+     */
+    uint16_t view_rsc_seqno[16];
+    bool invalidate;
++   struct fd6_state_ref view_ref[16];
++   struct fd6_state_ref samp_ref[16];
+ };
+ 
+ template <chip CHIP>
+--- a/src/gallium/drivers/freedreno/a6xx/fd6_texture.cc	2026-12-19 18:36:52
++++ b/src/gallium/drivers/freedreno/a6xx/fd6_texture.cc	2026-12-19 18:34:56
+@@ -26,11 +26,59 @@
+ static void fd6_texture_state_destroy(struct fd6_texture_state *state);
+ 
+ static void
++link_tex_ref(struct fd6_state_ref *ref, struct fd6_state_ref **head,
++             struct fd6_texture_state *state)
++{
++   ref->state = state;
++   ref->head = head;
++   ref->prev = NULL;
++   ref->next = *head;
++   if (*head)
++      (*head)->prev = ref;
++   *head = ref;
++}
++
++static void
++unlink_tex_ref(struct fd6_state_ref *ref)
++{
++   if (!ref->head)
++      return;
++   if (ref->prev)
++      ref->prev->next = ref->next;
++   else
++      *ref->head = ref->next;
++   if (ref->next)
++      ref->next->prev = ref->prev;
++   ref->head = NULL;
++   ref->prev = ref->next = NULL;
++}
++
++static void
++unlink_tex_state(struct fd6_texture_state *tex)
++{
++   for (unsigned i = 0; i < ARRAY_SIZE(tex->key.view_seqno); i++)
++      if (tex->key.view_seqno[i])
++         unlink_tex_ref(&tex->view_ref[i]);
++   for (unsigned i = 0; i < ARRAY_SIZE(tex->key.samp_seqno); i++)
++      if (tex->key.samp_seqno[i])
++         unlink_tex_ref(&tex->samp_ref[i]);
++}
++
++static void
+ remove_tex_entry(struct fd6_context *fd6_ctx, struct hash_entry *entry)
+ {
+    struct fd6_texture_state *tex = (struct fd6_texture_state *)entry->data;
++   unlink_tex_state(tex);
+    _mesa_hash_table_remove(fd6_ctx->tex_cache, entry);
+    fd6_texture_state_destroy(tex);
++}
++
++static void
++remove_tex_state(struct fd6_context *fd6_ctx, struct fd6_texture_state *state)
++{
++   struct hash_entry *entry = _mesa_hash_table_search(fd6_ctx->tex_cache, &state->key);
++   if (entry)
++      remove_tex_entry(fd6_ctx, entry);
+ }
+ 
+ static enum a6xx_tex_clamp
+@@ -397,16 +445,8 @@
+ 
+    fd_screen_lock(ctx->screen);
+ 
+-   hash_table_foreach (fd6_ctx->tex_cache, entry) {
+-      struct fd6_texture_state *state = (struct fd6_texture_state *)entry->data;
+-
+-      for (unsigned i = 0; i < ARRAY_SIZE(state->key.samp_seqno); i++) {
+-         if (samp->seqno == state->key.samp_seqno[i]) {
+-            remove_tex_entry(fd6_ctx, entry);
+-            break;
+-         }
+-      }
+-   }
++   while (samp->states)
++      remove_tex_state(fd6_ctx, samp->states->state);
+ 
+    util_idalloc_free(&fd6_ctx->tex_ids, samp->seqno);
+ 
+@@ -450,16 +490,8 @@
+ 
+    fd_screen_lock(ctx->screen);
+ 
+-   hash_table_foreach (fd6_ctx->tex_cache, entry) {
+-      struct fd6_texture_state *state = (struct fd6_texture_state *)entry->data;
+-
+-      for (unsigned i = 0; i < ARRAY_SIZE(state->key.view_seqno); i++) {
+-         if (view->seqno == state->key.view_seqno[i]) {
+-            remove_tex_entry(fd6_ctx, entry);
+-            break;
+-         }
+-      }
+-   }
++   while (view->states)
++      remove_tex_state(fd6_ctx, view->states->state);
+ 
+    fd_screen_unlock(ctx->screen);
+ }
+@@ -929,6 +961,18 @@
+     */
+    _mesa_hash_table_insert_pre_hashed(fd6_ctx->tex_cache, hash, &state->key,
+                                       state);
++   for (unsigned i = 0; i < ARRAY_SIZE(state->key.view_seqno); i++) {
++      if (!state->key.view_seqno[i])
++         continue;
++      struct fd6_pipe_sampler_view *view = fd6_pipe_sampler_view(tex->textures[i]);
++      link_tex_ref(&state->view_ref[i], &view->states, state);
++   }
++   for (unsigned i = 0; i < ARRAY_SIZE(state->key.samp_seqno); i++) {
++      if (!state->key.samp_seqno[i])
++         continue;
++      struct fd6_sampler_stateobj *sampler = fd6_sampler_stateobj(tex->samplers[i]);
++      link_tex_ref(&state->samp_ref[i], &sampler->states, state);
++   }
+ 
+ out_unlock:
+    fd_screen_unlock(ctx->screen);

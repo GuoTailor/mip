@@ -1,0 +1,10 @@
+--- /tmp/mesa-orig/mesa-26.2.5/src/gallium/drivers/freedreno/a6xx/fd6_zsa.cc	2026-10-14 23:12:24
++++ mesa-26.2.5/src/gallium/drivers/freedreno/a6xx/fd6_zsa.cc	2026-12-19 08:47:44
+@@ -250,6 +250,6 @@
+    struct fd6_zsa_stateobj *so = (struct fd6_zsa_stateobj *)hwcso;
+ 
+    for (int i = 0; i < ARRAY_SIZE(so->stateobj); i++)
+-      fd_ringbuffer_del(so->stateobj[i]);
++      fd_ringbuffer_del_site(so->stateobj[i], FD_RING_SITE_OBJ_CSO_DEL);
+    FREE(hwcso);
+ }

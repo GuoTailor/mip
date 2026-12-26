@@ -871,6 +871,17 @@ static const uint8_t *
 image_file(const char *name, uint64_t *size, bool *owned)
 {
 	*owned = false;
+	/*
+	 * The small image's directory named by adsp_firmware (e.g. fw-audio-mars/, stored compressed there: board/image.c
+	 * reads such a file out once and keeps it), then fw/ as userland/build.sh's ADSP=1 lays it out, then the root's.
+	 */
+	if (adsp_firmware != NULL && strcmp(adsp_firmware, "fw") != 0) {
+		const uint8_t *data = hakios_image_file(adsp_firmware, name, size, NULL);
+
+		if (data != NULL) {
+			return data;
+		}
+	}
 	{
 		const uint8_t *data = hakios_image_file("fw", name, size, NULL);  /* (board/image.c) */
 
@@ -887,8 +898,9 @@ image_file(const char *name, uint64_t *size, bool *owned)
 			return data;
 		}
 	}
-	printf("adsp: %u: no fw/%s in the small image nor /%s/%s on the root: put the phone's /vendor/firmware_mnt/image/%s into "
-	    "fw-audio/ and run SYSTEM=1 userland/build.sh (or ADSP=1, for the small image)\n", step, name, adsp_firmware, name, name);
+	printf("adsp: %u: no %s/%s in the small image nor /%s/%s on the root: put the phone's /vendor/firmware_mnt/image/%s into "
+	    "fw-audio/ and run SYSTEM=1 userland/build.sh (or ADSP=1, for the small image)\n", step, adsp_firmware, name,
+	    adsp_firmware, name, name);
 	return NULL;
 }
 
@@ -935,7 +947,8 @@ step_firmware(void)
 	struct elf_segment segment;
 	const uint8_t *header;
 	uint64_t size = 0, files = 0;
-	uint32_t count, hashes = 0, lowest = ~0u, highest = 0;
+	uint32_t count, hashes = 0, lowest = ~0u, highest = 0, loaded = 0, base;
+	bool relocatable = false;
 
 	announce("find the audio DSP's image in the small image or on the root, and check it against its own header");
 	image_forget();
@@ -951,6 +964,43 @@ step_firmware(void)
 		printf("adsp: %u: adsp.mdt is not such a header (%llu bytes)\n", step, size);
 		goto fail;
 	}
+	/*
+	 * A relocatable image (QCOM_MDT_RELOCATABLE in a segment's flags, Linux's mdt_loader.c): its segments'
+	 * addresses are taken from the lowest of them, which is put at the start of the DSP's memory, and TrustZone
+	 * is told the size from that lowest address. One that is not has its addresses as they are, and the lowest
+	 * has to be the DSP's memory's start.
+	 */
+	for (uint32_t i = 0; i < count; i++) {
+		mdt_segment(header, i, &segment);
+		if (!mdt_loaded(&segment)) {
+			continue;
+		}
+		if ((segment.flags >> 27 & 1) != 0) {
+			relocatable = true;
+		}
+		lowest = segment.paddr < lowest ? segment.paddr : lowest;
+		highest = segment.paddr + segment.memory_size > highest ? segment.paddr + segment.memory_size : highest;
+		loaded++;
+	}
+	if (loaded == 0 || !mdt_header_whole(header, count, size, &hashes)) {
+		printf("adsp: %u: not what TrustZone takes: %u segments to load; the header file has %llu bytes, "
+		    "the header %u and the hashes %u\n", step, loaded, size, 52 + 32 * count, hashes);
+		goto fail;
+	}
+	if (relocatable) {
+		base = lowest;
+	} else if (lowest != ADSP_MEMORY) {
+		printf("adsp: %u: not what TrustZone takes: the lowest segment at %#x, not the DSP's memory's start %#x, and the image "
+		    "does not say it is relocatable\n", step, lowest, ADSP_MEMORY);
+		goto fail;
+	} else {
+		base = ADSP_MEMORY;
+	}
+	if (highest - base > ADSP_MEMORY_SIZE) {
+		printf("adsp: %u: the image (%#x bytes from %#x) is larger than the DSP's memory (%#x bytes at %#x)\n", step,
+		    highest - base, base, ADSP_MEMORY_SIZE, ADSP_MEMORY);
+		goto fail;
+	}
 	for (uint32_t i = 0; i < count; i++) {
 		char name[16];
 
@@ -958,19 +1008,19 @@ step_firmware(void)
 		if (!mdt_loaded(&segment)) {
 			continue;
 		}
-		if (!mdt_within(&segment, ADSP_MEMORY, ADSP_MEMORY_SIZE)) {
+		if (!mdt_within(&segment, base, ADSP_MEMORY_SIZE)) {
 			printf("adsp: %u: segment %u (%#x, %#x bytes) is not within the DSP's memory\n", step, i, segment.paddr,
 			    segment.memory_size);
 			goto fail;
 		}
 		for (uint32_t j = 0; j < image.segments; j++) {
-			if (!mdt_apart(segment.paddr - ADSP_MEMORY, segment.memory_size, image.segment[j].at, image.segment[j].memory_size)) {
+			if (!mdt_apart(segment.paddr - base, segment.memory_size, image.segment[j].at, image.segment[j].memory_size)) {
 				printf("adsp: %u: segment %u (%#x, %#x bytes) is loaded over one before it\n", step, i, segment.paddr,
 				    segment.memory_size);
 				goto fail;
 			}
 		}
-		image.segment[image.segments].at = segment.paddr - ADSP_MEMORY;
+		image.segment[image.segments].at = segment.paddr - base;
 		image.segment[image.segments].file_size = segment.file_size;
 		image.segment[image.segments].memory_size = segment.memory_size;
 		image.segment[image.segments].file = NULL;
@@ -992,20 +1042,14 @@ step_firmware(void)
 			}
 			files += file_size;
 		}
-		lowest = segment.paddr < lowest ? segment.paddr : lowest;
-		highest = segment.paddr + segment.memory_size > highest ? segment.paddr + segment.memory_size : highest;
 		image.segments++;
-	}
-	if (image.segments == 0 || lowest != ADSP_MEMORY || !mdt_header_whole(header, count, size, &hashes)) {
-		printf("adsp: %u: not what TrustZone takes: %u segments to load, the lowest at %#x; the header file has %llu bytes, "
-		    "the header %u and the hashes %u\n", step, image.segments, lowest, size, 52 + 32 * count, hashes);
-		goto fail;
 	}
 	image.header = header;
 	image.header_size = size;
-	image.size = ((highest + 0xfff) & ~0xfffu) - ADSP_MEMORY;
-	printf("adsp: %u: the image is whole (%s): a header of %llu bytes (%u of hashes), %u segments, %llu bytes of files, %#x "
-	    "bytes of the DSP's %#x from %#x\n", step, from_root ? "from /fw on the root" : "from the small image", size, hashes,
+	image.size = ((highest + 0xfff) & ~0xfffu) - base;
+	printf("adsp: %u: the image is whole (%s%s): a header of %llu bytes (%u of hashes), %u segments, %llu bytes of files, %#x "
+	    "bytes of the DSP's %#x from %#x\n", step, from_root ? "from /fw on the root" : "from the small image",
+	    relocatable ? ", relocatable" : "", size, hashes,
 	    image.segments, files, image.size, ADSP_MEMORY_SIZE, ADSP_MEMORY);
 	return true;
 fail:

@@ -1,0 +1,9 @@
+{
+    "lun": 0,
+    "partition": 35,
+    "first": 55552768,
+    "last": 61844223,
+    "type": "1B81E7E6-F50D-419B-A739-2AEEF8DA3335",
+    "unique": "069C4332-A917-466B-80A1-1D0A87E20294",
+    "node": "/dev/block/sda35"
+}

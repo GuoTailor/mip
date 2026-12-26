@@ -1,0 +1,6 @@
+# quick icon/wallpaper check (RC_JOBS=darwin/userland/rc.jobs.icons root26-darwin.sh): unlock the lock screen, let the
+# home screen's icons draw, then page across and back for the screenshot before the run is stopped on the marker
+/hakios/bin/rwtouch wait 45 swipe 0.5 0.985 0.5 0.3 200 wait 8
+/hakios/bin/rwtouch swipe 0.85 0.5 0.15 0.5 250 wait 1 swipe 0.15 0.5 0.85 0.5 250 wait 3
+echo icons-done
+/bin/ps -A

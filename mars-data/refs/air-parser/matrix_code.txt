@@ -1,0 +1,293 @@
+// --msaa-matrix: bisect the GMEM multisample hole pattern. Each case renders the same draw in sysmem and in tiles into
+// targets filled with sentinels, then compares the stored samples (raw target memory) and the resolved pixels.
+struct MsaaCase {
+    const char* name;
+    uint32_t W, H, S;
+    bool srgb, loadClear, storeSamples, resolve, fullTri;
+    uint8_t depthKind;   // 0 none, 1 Depth32Float, 2 Depth32Float_Stencil8
+    uint32_t depthCompare;   // MTL/Adreno compare: 1 Less, 4 Greater, 7 Always
+    bool depthWrite;
+    bool depthClear;     // depth load action Clear (else DontCare)
+    double clearDepth;
+    double fullZ;        // z of the fullscreen triangle
+    uint32_t draws;      // 1: only the fullscreen triangle; 28: plus 27 random triangles
+    uint8_t dump;        // print per-row hole runs of the first rows
+    uint8_t half;        // viewport covers the left half only
+    uint8_t skipSys;     // do not run the sysmem pass
+    uint8_t skipTls;     // do not run the tiles pass
+};
+
+static void msaaMatrixOne(Gpu& gpu, CommandQueue& queue, const MsaaCase& k) {
+    std::string why;
+    TextureDesc cd;
+    cd.type = k.S > 1 ? TextureType::k2DMultisample : TextureType::k2D;
+    cd.samples = k.S;
+    cd.format = k.srgb ? PixelFormat::kBGRA8UnormSrgb : PixelFormat::kBGRA8Unorm;
+    cd.width = k.W;
+    cd.height = k.H;
+    cd.usage = kTextureUsageRenderTarget | kTextureUsageRead;
+    TextureDesc dd = cd;
+    dd.format = k.depthKind == 2 ? PixelFormat::kDepth32FloatStencil8 : PixelFormat::kDepth32Float;
+    dd.usage = kTextureUsageRenderTarget;
+    TextureDesc od = cd;
+    od.type = TextureType::k2D;
+    od.samples = 1;
+    auto ms = Texture::make(gpu, cd, &why);
+    auto msd = (ms != nullptr && k.depthKind != 0) ? Texture::make(gpu, dd, &why) : nullptr;
+    auto out = ms != nullptr ? Texture::make(gpu, od, &why) : nullptr;
+    const uint32_t N = 28;
+    auto vb = out != nullptr ? newBuffer(gpu, N * 3 * 32, &why) : nullptr;
+    if (ms == nullptr || out == nullptr || vb == nullptr || (k.depthKind != 0 && msd == nullptr)) {
+        std::printf("matrix: FAIL %s: %s\n", k.name, why.c_str());
+        std::fflush(stdout);
+        return;
+    }
+    {
+        auto* f = static_cast<float*>(vb->contents());
+        std::mt19937 rng(7);
+        std::uniform_real_distribution<float> pos(-1.2f, 1.2f), z(0.05f, 0.95f), c(0.0f, 1.0f);
+        for (uint32_t t = 0; t < N; t++) {
+            const float colour[4] = {c(rng), c(rng), c(rng), 1.0f};
+            for (uint32_t v = 0; v < 3; v++) {
+                const float vert[8] = {pos(rng), pos(rng), z(rng), 1.0f, colour[0], colour[1], colour[2], colour[3]};
+                memcpy(f + 8 * (3 * t + v), vert, 32);
+            }
+        }
+        if (k.fullTri) {
+            const float pos3[3][2] = {{-1.0f, -1.0f}, {3.0f, -1.0f}, {-1.0f, 3.0f}};
+            const float colour[4] = {0.2f, 0.6f, 0.9f, 1.0f};
+            for (uint32_t v = 0; v < 3; v++) {
+                const float vert[8] = {pos3[v][0], pos3[v][1], float(k.fullZ), 1.0f, colour[0], colour[1], colour[2], colour[3]};
+                memcpy(f + 8 * v, vert, 32);
+            }
+        }
+    }
+    Program prog{kernels::tri_pos_vs_air, kernels::tri_color_fs_air, Linkage{}, "tri_pos"};
+    prog.vertexDescriptor.attributes[0] = VertexAttribute{VertexFormat::kFloat4, 0, 0};
+    prog.vertexDescriptor.attributes[1] = VertexAttribute{VertexFormat::kFloat4, 16, 0};
+    prog.vertexDescriptor.layouts[0] = VertexLayout{32, VertexStep::kPerVertex, 1};
+    prog.samples = k.S;
+    const Viewport whole{0, 0, double(k.W), double(k.H), 0, 1};
+    const Viewport vp = k.half ? Viewport{0, 0, double(k.W) / 2, double(k.H), 0, 1} : whole;
+    struct Got {
+        std::vector<uint8_t> raw, res;
+        unsigned tiles = 0;
+        bool ok = false;
+        std::string err;
+    };
+    auto run = [&](bool gmem) -> Got {
+        Got g;
+        fillBo(*ms, 0xc0c0c0c0u);
+        fillBo(*out, 0x5a5a5a5au);
+        auto c = queue.commandBuffer();
+        c->setGmem(gmem);
+        RenderPass rp;
+        rp.color0 = ms.get();
+        rp.load = k.loadClear ? LoadAction::kClear : LoadAction::kDontCare;
+        rp.clearColor[0] = 0.25;
+        rp.clearColor[1] = 0.5;
+        rp.clearColor[2] = 0.75;
+        rp.clearColor[3] = 1.0;
+        rp.store = k.storeSamples ? StoreAction::kStore : StoreAction::kDontCare;
+        rp.resolve = k.resolve ? out.get() : nullptr;
+        if (k.depthKind != 0) {
+            rp.depth = msd.get();
+            rp.depthLoad = k.depthClear ? LoadAction::kClear : LoadAction::kDontCare;
+            rp.depthStore = StoreAction::kDontCare;
+            rp.clearDepth = k.clearDepth;
+            if (k.depthKind == 2) {
+                rp.stencil = msd.get();
+                rp.stencilLoad = k.depthClear ? LoadAction::kClear : LoadAction::kDontCare;
+                rp.stencilStore = StoreAction::kDontCare;
+                rp.clearStencil = 0;
+            }
+        }
+        Bindings vsb;
+        vsb.buffers = {Binding{vb.get(), 0}};
+        bool ok = true;
+        if (k.fullTri) {
+            Draw d;
+            d.vertexCount = 3;
+            d.viewport = vp;
+            if (k.depthKind != 0) d.depth = DepthState{k.depthCompare, k.depthWrite};
+            ok = c->draw(prog, rp, d, vsb, Bindings{});
+            rp.load = LoadAction::kLoad;
+            if (k.depthKind != 0) rp.depthLoad = LoadAction::kLoad;
+            if (k.depthKind == 2) rp.stencilLoad = LoadAction::kLoad;
+        }
+        if (k.fullTri ? (k.draws > 1) : true) {
+            for (uint32_t t = 0; t < N; t++) {
+                Draw d;
+                d.vertexStart = 3 * t;
+                d.vertexCount = 3;
+                d.viewport = vp;
+                if (k.depthKind != 0) d.depth = DepthState{k.depthCompare, k.depthWrite};
+                ok = ok && c->draw(prog, rp, d, vsb, Bindings{});
+                rp.load = LoadAction::kLoad;
+                if (k.depthKind != 0) rp.depthLoad = LoadAction::kLoad;
+                if (k.depthKind == 2) rp.stencilLoad = LoadAction::kLoad;
+            }
+        }
+        if (!ok) {
+            g.err = "draw refused: " + c->error();
+            return g;
+        }
+        c->commit();
+        c->waitUntilCompleted();
+        if (c->status() != CommandBuffer::kCompleted) {
+            g.err = "status " + std::to_string(int(c->status())) + ": " + c->error();
+            return g;
+        }
+        g.tiles = c->counts().tiles;
+        const auto& mb = ms->buffer();
+        const auto* mraw = static_cast<const uint8_t*>(mb->contents());
+        g.raw.assign(mraw, mraw + mb->length());
+        g.res.resize(size_t(k.W) * k.H * 4);
+        const uint8_t* src = static_cast<const uint8_t*>(out->contents());
+        const uint64_t op = out->bytesPerRow();
+        for (uint32_t y = 0; y < k.H; y++) memcpy(g.res.data() + size_t(y) * k.W * 4, src + size_t(y) * op, size_t(k.W) * 4);
+        g.ok = true;
+        return g;
+    };
+    const Got sys = k.skipSys ? Got{} : run(false);
+    const Got tls = k.skipTls ? Got{} : run(true);
+    if (k.skipSys || k.skipTls) {
+        const Got& g = k.skipSys ? tls : sys;
+        std::printf("matrix: %-54s %s %s\n", k.name, k.skipSys ? "tiles-only" : "sys-only", g.ok ? "ok" : g.err.c_str());
+        std::fflush(stdout);
+        return;
+    }
+    if (!sys.ok || !tls.ok) {
+        std::printf("matrix: FAIL %s: sysmem %s; tiles %s\n", k.name, sys.ok ? "ok" : sys.err.c_str(), tls.ok ? "ok" : tls.err.c_str());
+        std::fflush(stdout);
+        return;
+    }
+    std::vector<uint8_t> holeMap;
+    if (k.dump) holeMap.assign(size_t(k.W) * k.H, 0);
+    uint64_t bad1 = 0, badAny = 0;
+    uint32_t bx = 0, by = 0, sv = 0, tv = 0;
+    for (uint32_t y = 0; y < k.H; y++) {
+        for (uint32_t x = 0; x < k.W; x++) {
+            const uint8_t* a = sys.res.data() + (size_t(y) * k.W + x) * 4;
+            const uint8_t* b = tls.res.data() + (size_t(y) * k.W + x) * 4;
+            if (memcmp(a, b, 4) == 0) continue;
+            badAny++;
+            uint32_t dmax = 0;
+            for (int ch = 0; ch < 4; ch++) dmax = std::max(dmax, uint32_t(std::abs(int(a[ch]) - int(b[ch]))));
+            if (dmax > 1) {
+                if (!holeMap.empty()) holeMap[size_t(y) * k.W + x] = 1;
+                if (bad1 == 0) {
+                    bx = x;
+                    by = y;
+                    memcpy(&sv, a, 4);
+                    memcpy(&tv, b, 4);
+                }
+                bad1++;
+            }
+        }
+    }
+    uint64_t rawPix = 0, depthHits = 0, sysClearHits = 0, tlsClearHits = 0;
+    uint32_t xblk[16] = {};
+    uint32_t tyHit[64] = {}, txHit[8] = {};
+    uint8_t y128[128] = {}, x96mask[96] = {};
+
+    uint32_t firstN = 0;
+    char firstList[520];
+    size_t fu = 0;
+    firstList[0] = 0;
+    const uint32_t clearWord = k.srgb ? 0xff89bce1u : 0xff4080bfu;
+    if (k.storeSamples && !sys.raw.empty() && sys.raw.size() == tls.raw.size()) {
+        const uint64_t pitch = ms->bytesPerRow();
+        const uint64_t rowWords = pitch / 4;
+        for (uint32_t y = 0; y < k.H; y++) {
+            for (uint32_t xr = 0; xr < k.W; xr++) {
+                bool diff = false;
+                for (uint32_t s = 0; s < k.S; s++) {
+                    const size_t off = (size_t(y) * rowWords + (size_t(xr) * k.S + s)) * 4;
+                    if (off + 4 > sys.raw.size()) break;
+                    uint32_t asw, bsw;
+                    memcpy(&asw, &sys.raw[off], 4);
+                    memcpy(&bsw, &tls.raw[off], 4);
+                    if (s == 0) {
+                        sysClearHits += asw == clearWord;
+                        tlsClearHits += bsw == clearWord;
+                    }
+                    if (asw != bsw) {
+                        diff = true;
+                        if (bsw == 0x3f000000u) depthHits++;
+                        if (firstN < 3 && fu + 48 < sizeof(firstList)) {
+                            fu += (size_t)snprintf(firstList + fu, sizeof(firstList) - fu, " (%u,%u,s%u %08x/%08x)", xr, y, s, asw, bsw);
+                            firstN++;
+                        }
+                    }
+                }
+                if (diff) {
+                    rawPix++;
+                    if (xr / 96 < 16) xblk[xr / 96]++;
+                    if (y / 128 < 64) tyHit[y / 128]++;
+                    if (xr / 672 < 8) txHit[xr / 672]++;
+                    y128[y & 127] = 1;
+                    x96mask[xr % 96] = 1;
+                }
+            }
+        }
+    }
+    std::printf("matrix: %-54s tiles %u/%u; res >1 %llu (any %llu)", k.name, sys.tiles, tls.tiles, (unsigned long long)bad1,
+                (unsigned long long)badAny);
+    if (bad1 != 0) std::printf(" first (%u,%u) %08x/%08x", bx, by, sv, tv);
+    if (rawPix != 0) {
+        std::printf("; rawpix %llu dv%llu clr(sys/tls) %llu/%llu", (unsigned long long)rawPix, (unsigned long long)depthHits,
+                    (unsigned long long)sysClearHits, (unsigned long long)tlsClearHits);
+        std::printf("\n        y128:");
+        for (int i = 0; i < 128; i += 8) {
+            unsigned v = 0;
+            for (int b = 0; b < 8; b++) v |= (y128[i + b] ? 1u : 0u) << b;
+            std::printf("%02x", v);
+        }
+        std::printf(" x96:");
+        for (int i = 0; i < 96; i += 8) {
+            unsigned v = 0;
+            for (int b = 0; b < 8; b++) v |= (x96mask[i + b] ? 1u : 0u) << b;
+            std::printf("%02x", v);
+        }
+        std::printf("\n        ty:");
+        for (int i = 0; i < 24 && (uint32_t)(i * 128) < k.H; i++) std::printf("%s%u", i != 0 ? "," : "", tyHit[i]);
+        std::printf(" tx:%u,%u xblk:", txHit[0], txHit[1]);
+        for (int i = 0; i < 14 && (uint32_t)(i * 96) < k.W; i++) std::printf("%s%u", i != 0 ? "," : "", xblk[i]);
+        std::printf(" firsts%s", firstList);
+    }
+    std::printf("\n");
+    if (!holeMap.empty()) {
+        for (uint32_t y = 0; y < std::min(k.H, 160u); y++) {
+            std::printf("        r%u:", y);
+            uint32_t runs = 0;
+            for (uint32_t x = 0; x < k.W;) {
+                if (!holeMap[size_t(y) * k.W + x]) { x++; continue; }
+                uint32_t x0 = x;
+                while (x < k.W && holeMap[size_t(y) * k.W + x]) x++;
+                if (runs++ < 80) std::printf("%s%u-%u", runs > 1 ? "," : "", x0, x - 1);
+            }
+            if (runs == 0) std::printf("-");
+            if (runs > 80) std::printf("+%u", runs - 80);
+            std::printf("\n");
+        }
+    }
+    std::fflush(stdout);
+}
+
+static void msaaMatrixProbe(Gpu& gpu, CommandQueue& queue) {
+    const MsaaCase cases[] = {
+        {"A ctrl 1320 2x srgb D32F clr less+wr store+res", 1320, 2868, 2, true, true, true, true, true, 1, 1, true, true, 1.0, 0.5, 1, 0, 0, 0, 0},
+        {"P poster 1320 2x srgb D32F clr greater z0.5 wr", 1320, 2868, 2, true, true, true, true, true, 1, 4, true, true, 0.0, 0.5, 1, 0, 0, 0, 0},
+        {"P2 poster dontcare color greater wr", 1320, 2868, 2, true, false, true, true, true, 1, 4, true, true, 0.0, 0.5, 1, 0, 0, 0, 0},
+        {"P3 poster greater nowr", 1320, 2868, 2, true, true, true, true, true, 1, 4, false, true, 0.0, 0.5, 1, 0, 0, 0, 0},
+        {"I 1320 4x srgb D32F clr less+wr", 1320, 2868, 4, true, true, true, true, true, 1, 1, true, true, 1.0, 0.5, 1, 0, 0, 0, 0},
+        {"J 960 2x srgb D32F clr less+wr", 960, 2868, 2, true, true, true, true, true, 1, 1, true, true, 1.0, 0.5, 1, 0, 0, 0, 0},
+        {"K 828 1792 2x srgb D32F clr less+wr", 828, 1792, 2, true, true, true, true, true, 1, 1, true, true, 1.0, 0.5, 1, 0, 0, 0, 0},
+        {"S D32FS8 1320 2x srgb clr less+wr", 1320, 2868, 2, true, true, true, true, true, 2, 1, true, true, 1.0, 0.5, 1, 0, 0, 0, 0},
+        {"H nodepth 1320 2x srgb store+res", 1320, 2868, 2, true, true, true, true, true, 0, 7, false, false, 1.0, 0.5, 1, 0, 0, 0, 0},
+        {"M 1320 2x srgb D32F 28 draws less+wr", 1320, 2868, 2, true, true, true, true, true, 1, 1, true, true, 1.0, 0.5, 28, 0, 0, 0, 0},
+        {"N 1320 2x unorm D32F clr less+wr", 1320, 2868, 2, false, true, true, true, true, 1, 1, true, true, 1.0, 0.5, 1, 0, 0, 0, 0},
+    };
+    for (const MsaaCase& k : cases) msaaMatrixOne(gpu, queue, k);
+}

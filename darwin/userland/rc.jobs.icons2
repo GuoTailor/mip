@@ -1,0 +1,5 @@
+# icon/home screen check with a long settle (RC_JOBS=darwin/userland/rc.jobs.icons2 root26-darwin.sh): unlock, dismiss the
+# shader cache alert (Hide), wait 25 s for the icons to finish, then leave the home screen for the screenshot
+/hakios/bin/rwtouch wait 45 swipe 0.5 0.985 0.5 0.3 200 wait 5
+/hakios/bin/rwtouch tap 0.678 0.38 wait 25
+echo icons2-done

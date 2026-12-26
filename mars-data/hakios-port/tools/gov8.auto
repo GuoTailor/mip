@@ -1,0 +1,15 @@
+wait 5
+battery 20
+shot gov8-home
+cmd sysctl hw.backlight.level sysctl kern.hakios.battery_current_ma sysctl kern.hakios.gpu_speed_mhz
+cmd sysctl kern.hakios.policy0_mhz sysctl kern.hakios.policy4_mhz sysctl kern.hakios.policy7_mhz
+wait 30
+cmd sysctl kern.hakios.battery_current_ma sysctl hw.thermal.cpu1_temp sysctl hw.thermal.gpu_temp
+cmd sysctl kern.hakios.gpu_speed_mhz sysctl kern.hakios.policy4_mhz sysctl kern.hakios.policy7_mhz
+wait 30
+cmd sysctl kern.hakios.battery_current_ma sysctl hw.thermal.cpu1_temp sysctl hw.thermal.gpu_temp
+cmd sysctl kern.hakios.gpu_speed_mhz sysctl kern.hakios.policy4_mhz sysctl kern.hakios.policy7_mhz
+wait 30
+cmd sysctl kern.hakios.battery_current_ma sysctl hw.thermal.battery_temp sysctl kern.hakios.gpu_temp_c
+shot gov8-idle
+log gov8

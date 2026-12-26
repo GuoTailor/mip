@@ -104,6 +104,8 @@ void hakios_cpufreq_init(void);
 /* the kernel's log beside the console (board/input.c): what the parking of the small cores says there is not looked at */
 void hakios_tl(const char *format, ...) __printflike(1, 2);
 void hakios_tl(const char *format __unused, ...) {}
+/* the thermal limiter's per-group cap (board/thermal.c): nothing held back in these scenarios */
+uint32_t hakios_thermal_cap_row(uint32_t domain __unused) { return UINT32_MAX; }
 
 /*
  * (cpu_gov=0 in every scenario that raises the clocks: the governor board/cpufreq.c starts after them looks at the
@@ -346,6 +348,7 @@ look(uint32_t big_busy)
 	for (unsigned i = 4; i < 7; i++) {
 		busy_of[i] = big_busy;
 	}
+	gov[1].busy = big_busy;                 /* (the steady state of the average: the row logic at a busy share) */
 	gov_look(busy_of);
 }
 
@@ -397,7 +400,7 @@ governor_goes_down_slowly(void)
 	CHECK(epss.wanted[1] == 0, "and four: row 0: %u", epss.wanted[1]);
 }
 
-/* up at once: to the row that covers the load, or to the top from 90% */
+/* up at once: to the row that covers the load; a single 90% look is one row up, not the top (sustained load climbs) */
 static void
 governor_goes_up_at_once(void)
 {
@@ -416,8 +419,32 @@ governor_goes_up_at_once(void)
 	look(0);
 	look(0);
 	CHECK(epss.wanted[1] == 1, "not down: a look at its row came between: %u", epss.wanted[1]);
-	look(90);
-	CHECK(epss.wanted[1] == 8, "90%%: the top: %u", epss.wanted[1]);
+	look(90);                               /* 844.8 MHz * 90% * 1.25 = 950.4 MHz: row 2 (960), not the top */
+	CHECK(epss.wanted[1] == 2, "90%%: the row that covers it: %u", epss.wanted[1]);
+	for (int i = 0; i < 8; i++) {
+		look(90);
+	}
+	CHECK(epss.wanted[1] == 8, "90%% kept up: the top: %u", epss.wanted[1]);
+}
+
+/* a short burst does not climb the group to its top: the busy share is averaged (1/8 newest), sustained load does */
+static void
+governor_smooths_bursts(void)
+{
+	governed();
+	for (int i = 0; i < 8; i++) {
+		look(0);
+	}
+	CHECK(gov[1].row == 0 && epss.wanted[1] == 0, "idle: row 0: %u", gov[1].row);
+	for (unsigned i = 4; i < 7; i++) {
+		busy_of[i] = 100;
+	}
+	gov_look(busy_of);
+	CHECK(gov[1].row == 0 && epss.wanted[1] == 0, "one busy look is averaged: row %u, wanted %u", gov[1].row, epss.wanted[1]);
+	for (int i = 0; i < 60; i++) {
+		gov_look(busy_of);
+	}
+	CHECK(gov[1].row > 0 && epss.wanted[1] > 0, "sustained busy climbs: row %u, wanted %u", gov[1].row, epss.wanted[1]);
 }
 
 /* at the run's end the governed groups at their top rows, and no other written */
@@ -445,11 +472,13 @@ governor_leaves_a_shared_group(void)
 	hakios_cpufreq_init();
 	boot_args = "";
 	gov_start();
-	CHECK(gov[0].base != 0 && gov[1].base == 0 && gov[2].base == 0, "only the small group, all of whose cores are ours");
+	CHECK(gov[0].base != 0 && gov[1].base != 0 && gov[2].base == 0,
+	    "the small and the big group are governed (one core of the big group is ours); the prime group has none");
 	look(0);
 }
 
-/* thermal=2 holds the rows back itself, and cpu_gov=0 asks for none: no governor */
+/* thermal=2 no longer switches the load governor off: the limiter caps each group's top row
+ * (hakios_thermal_cap_row), and the governor keeps scaling by load under that cap */
 static void
 governor_not_with_thermal(void)
 {
@@ -458,7 +487,7 @@ governor_not_with_thermal(void)
 	hakios_cpufreq_init();
 	boot_args = "thermal=2";
 	gov_start();
-	CHECK(!gov_on && gov[1].base == 0, "a group governed");
+	CHECK(gov_on && gov[0].base != 0 && gov[1].base != 0 && gov[2].base != 0, "the governor runs under thermal=2");
 }
 
 /*
@@ -550,6 +579,7 @@ main(int argc, char **argv)
 		{ "not_in_charge", not_in_charge }, { "core_counts_said", core_counts_said }, { "odd_tables", odd_tables }, { "off_by_default", off_by_default }, { "not_listed", not_listed },
 		{ "unknown_board", unknown_board }, { "governor_starts", governor_starts }, { "governor_row_past_the_table", governor_row_past_the_table },
 		{ "governor_goes_down_slowly", governor_goes_down_slowly }, { "governor_goes_up_at_once", governor_goes_up_at_once },
+		{ "governor_smooths_bursts", governor_smooths_bursts },
 		{ "governor_quiesced", governor_quiesced }, { "governor_leaves_a_shared_group", governor_leaves_a_shared_group },
 		{ "governor_not_with_thermal", governor_not_with_thermal }, { "small_cores_parked", small_cores_parked },
 		{ "small_cores_kept_parked", small_cores_kept_parked }, { "small_cores_not_parked", small_cores_not_parked },

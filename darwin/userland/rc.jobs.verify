@@ -1,0 +1,8 @@
+# verify: unlock, dismiss alert, home screenshot marker, Control Center marker, Settings marker, then stay alive
+/hakios/bin/rwtouch wait 45 swipe 0.5 0.985 0.5 0.3 200 wait 5 tap 0.678 0.382 wait 35
+echo verify-home
+/hakios/bin/rwtouch wait 20 swipe 0.92 0.01 0.92 0.45 250 wait 6
+echo verify-cc
+/hakios/bin/rwtouch wait 20 swipe 0.5 0.98 0.5 0.4 200 wait 3 open com.apple.Preferences wait 15
+echo verify-settings
+/hakios/bin/rwtouch wait 3600

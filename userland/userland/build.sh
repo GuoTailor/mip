@@ -224,7 +224,8 @@ if [ -d $DARWIN_FW/rootfs/usr/lib ]; then
 		# library the way the driver does.
 		$DYN -Wno-four-char-constants -framework CoreFoundation -framework IOSurface \
 			-framework IOKit -o obj/drawable_test src/drawable_test.c src/drawable.m
-		$DYN -o obj/rwtouch src/rwtouch.c
+		$DYN -framework CoreFoundation -o obj/rwtouch src/rwtouch.c
+		[ -f obj/rwtouch ] && [ -f src/battery_test.entitlements ] && { ${LDID:-ldid} -Ssrc/battery_test.entitlements obj/rwtouch 2>/dev/null || true; }
 		# the kernel's thermal pressure passed on to Darwin (src/thermald.c)
 		$DYN -o obj/thermald src/thermald.c
 		$DYN -framework CoreFoundation -framework AudioToolbox -framework AVFoundation -lobjc -o obj/sound_test ../../components/audio/sound_test.c

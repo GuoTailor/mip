@@ -1,0 +1,34 @@
+wait-log 180 bt-uart: identification complete
+wait 15
+wait 20
+cmd button home
+wait 1
+cmd swipe 0.85 0.005 0.85 0.5 300
+wait 4
+shot cc0
+cmd hold 0.30 0.235 800
+wait 3
+shot cc1
+cmd tap 0.71 0.31
+wait 2
+shot cc2
+cmd tap 0.55 0.343
+wait 4
+shot cc3
+wait 15
+shot cc4
+cmd sysctl kern.hakios.bt_trace 520
+cmd tap 0.71 0.50
+wait 4
+shot cc5
+wait 12
+shot cc6
+cmd grep /private/var/tmp/oslog-boot.txt AirDrop|Discoverable|advertis 64000000 80
+cmd grep /private/var/tmp/oslog-boot.txt _airdrop|appsvcprepair 64000000 50
+cmd grep /private/var/tmp/oslog-boot.txt bluetoothd[|sharingd[ 64000000 80
+cmd grep /private/var/tmp/oslog-boot.txt CoreBluetooth|CBXpc|powered 64000000 60
+cmd ls /private/var/tmp 32
+cmd mv /private/var/tmp/oslog-boot.txt /private/var/tmp/oslog-awdl28.txt
+log airdrop
+battery 5
+stop

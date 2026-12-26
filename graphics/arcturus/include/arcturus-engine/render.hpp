@@ -413,6 +413,12 @@ constexpr uint32_t kBlitFlushValue = 11;
 // the binning pass's cache flush, before the tiles read the visibility streams (fd6's FD6_FLUSH_CACHE after it)
 constexpr uint32_t kTableBinFlushAt = 76;
 constexpr uint32_t kBinFlushValue = 12;
+// the CCUs cleaned before the GMEM layout is programmed (turnip's tu_emit_cache_flush_ccu(GMEM): a line still held from
+// a sysmem pass would be written back into a bin after the colour cache moves to GMEM's end)
+constexpr uint32_t kTableGmemCcuFlushAt = 84;
+constexpr uint32_t kGmemCcuFlushValue = 14;
+constexpr uint32_t kTableGmemCcuDepthFlushAt = 88;
+constexpr uint32_t kGmemCcuDepthFlushValue = 15;
 constexpr uint32_t kTableZeroedBytes = 96;        // what tableStart zeroes from kTableTimestampsAt: every word above
 static_assert(kTableMoreClearFlushAt + 4 * (kMaxColorOutputs - 1) <= kTableZeroedBytes, "the Clears' words are zeroed");
 // an occlusion query's two snapshots of the running sample count (RB_SAMPLE_COUNT_ADDR), begin and end, 64 bits each

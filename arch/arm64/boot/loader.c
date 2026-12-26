@@ -57,6 +57,7 @@
 #include "src/dsu_write.c"        /* the system image written through its extents, and nowhere else */
 #include "src/dsu.c"              /* the Darwin system image as an Android DSU image ("oem dsu") */
 #include "src/download.c"         /* where a download over USB goes, and how much of it fits */
+#include "src/menu.c"             /* the on-panel boot menu, the PMIC keys, the slot switch */
 #include "src/commands.c"         /* the commands taken over USB */
 #include "src/ramfb.c"            /* QEMU's display in the shape of the phone's screen */
 
@@ -103,6 +104,18 @@ efi_main(efi_handle image, efi_system_table *st)
 	wdt_arm();
 
 	int have_payload = parse_payload(&pi, 0);
+	/* The host reads getvar battery before staging or running a payload (cycle.py's
+	 * 20% gate). Read it through the firmware's charger protocols as soon as the
+	 * payload asks for the battery, the same condition run_kernel() uses, so USB
+	 * recovery and the boot menu report it too. */
+	if (have_payload && pi.cmdline != NULL && PLAT->uefi_charger) {
+		for (const char *c = pi.cmdline; *c; c++)
+			if ((c == pi.cmdline || c[-1] == ' ') && starts_with(c, "battery=1") &&
+			    (c[9] == 0 || c[9] == ' ')) {
+				charger_start();
+				break;
+			}
+	}
 	/* ABL/U-Boot may start the loader without an XNUP payload. That is a
 	 * recoverable packaging or transfer error, not a reason to cold-reset the
 	 * phone: bring up the same fastboot channel used by --usb payloads so the
@@ -123,9 +136,41 @@ efi_main(efi_handle image, efi_system_table *st)
 		}
 	}
 
-	/* One-shot mode: run the kernel that came with the image, then reset. */
+	/* Flashed loader image (no usb=1 entry): show the boot menu, as k90's xnuloader does.
+	 * Pull from RAM with fastboot boot keeps the old usb_mode path above untouched. */
 	if (have_payload) {
-		run_kernel(0, 0);
+		int choice = boot_menu_show(&pi);
+
+		if (choice == MENU_CHOICE_IOS && pi.kernel != NULL) {
+			menu_slot_maintain_current();
+			run_kernel(0, 0);
+			print("menu: iOS returned to the loader\n");
+			if (USB != NULL && usb_connected) {
+				usb_command_loop();
+			}
+			reboot();
+		} else if (choice == MENU_CHOICE_ANDROID) {
+			const char *err = menu_slot_set_active_other();
+
+			if (err == NULL) {
+				print("menu: resetting into Android\n");
+				flush_log();
+				reboot();
+			}
+			print("menu: Android boot failed: %s\n", err);
+			if (USB != NULL && usb_connected) {
+				usb_command_loop();
+			}
+			reboot();
+		} else {
+			print("menu: entering Fastboot Diagnostics\n");
+			menu_slot_maintain_current();
+			if (USB != NULL || usb_start()) {
+				flush_log();
+				usb_command_loop();
+			}
+			reboot();
+		}
 	}
 	reboot();
 	return 0;

@@ -162,7 +162,7 @@ static const struct bt_vendor_answer bt_vendor_answers[] = {
 	{ 0xfce9, 0x4e,   2 },	/* _BCM_LEMetaTrackSensorV2 */
 	{ 0xfce9, 0x58,   2 },	/* _BCM_LEMetaTrackSensorV3 */
 	{ 0xfd21,   -1,  16 },	/* _BCM_AntennaDiversity */
-	{ 0xfd23, 0x0a,   1 },	/* _BCM_ReadLocalControllerCachedInfo */
+	{ 0xfd23, 0x0a,   4 },	/* _BCM_ReadLocalControllerCachedInfo: sub, version 0, length 0 */
 	{ 0xfd48,   -1,   1 },	/* _BCM_CreateMultipleAdvInstance */
 	{ 0xfd97,   -1,   1 },	/* _BCM_Load_MSFFile */
 	{ 0xfdd0, 0x01,   6 },	/* _SRS_ReadProprietaryRemoteFeatures */
@@ -248,6 +248,20 @@ bt_answer_here(const uint8_t *c, unsigned n, uint32_t quirks, uint8_t *event, un
 
 		if (op == 0xfd1b) {
 			return bt_command_complete(event, room, op, 64, sub != 0 ? sub : 0x51);
+		}
+		if (op == 0xfd23) {
+			/* ReadLocalControllerCachedInfo (0xfd23, sub 0x0a): Broadcom's parser reads, after the sub-command,
+			 * a version byte, a 16-bit length and that many bytes. With version 0 and length 0 it passes its
+			 * "length == remaining" assertion and completes with status 105 ("not found"), which bluetoothd
+			 * logs and continues from. Echoing the sub-command with a wrong length killed bluetoothd on that
+			 * assertion; omitting the sub-command left it waiting 15 s (reason 3602). */
+			return bt_command_complete(event, room, op, 4, sub);
+		}
+		if (op == 0xfce9 && (sub == 0x37 || sub == 0x38)) {
+			/* LE Meta AdvMatchingRuleEnhanced (V2): _BCM_SubOpcodeChecker consumes the echoed sub-command
+			 * and _BCM_U8_U8_U8EventParser reads three bytes after it. A status-only answer made the parser
+			 * assert on bcm_vsc.c:109 ("ByteStream_NumReadBytesAvail(*pBs) >= 1") and killed bluetoothd. */
+			return bt_command_complete(event, room, op, 4, sub);
 		}
 		/* (the answers of 0xfe2c, the advertising buffers and match tables, begin with the sub-command, which bluetoothd's
 		 * parsers check: "SubOpcode Incorrect", and the match table it sets up for a scan taken for failed) */

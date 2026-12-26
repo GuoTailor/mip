@@ -1,0 +1,14 @@
+wait-log 180 bt-uart: identification complete
+wait 15
+cmd button home
+wait 1
+cmd swipe 0.85 0.005 0.85 0.5 300
+wait 2
+cmd hold 0.30 0.235 800
+wait 2
+cmd tap 0.71 0.31
+wait 2
+shot cc3
+log awdl7
+battery 20
+stop

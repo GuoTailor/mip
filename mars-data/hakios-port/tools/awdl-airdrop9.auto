@@ -1,0 +1,29 @@
+wait-log 180 bt-uart: identification complete
+wait 30
+cmd button home
+wait 1
+cmd swipe 0.85 0.005 0.85 0.5 300
+wait 4
+shot cc0
+cmd hold 0.30 0.235 800
+wait 3
+shot cc1
+cmd tap 0.71 0.31
+wait 2
+cmd tap 0.55 0.343
+wait 4
+shot a3
+wait 10
+shot d1
+wait 15
+shot d2
+wait 15
+shot d3
+wait 20
+shot d4
+wait 20
+shot d5
+cmd grep /private/var/tmp/oslog-boot.txt RPPairing|AirDropNW|Discoverable|AirDropUI 64000000 100
+log airdrop
+battery 5
+stop

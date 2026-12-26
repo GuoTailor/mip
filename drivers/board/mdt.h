@@ -78,7 +78,10 @@ mdt_apart(uint32_t a, uint32_t a_size, uint32_t b, uint32_t b_size)
 
 /*
  * Is the header file the ELF header, the table and the block of hashes, and nothing else: one segment of hashes
- * and only one, of some bytes, whose place in the file is right after the table, and the file ending with it?
+ * and only one, of some bytes, and the file ending with them. Linux's qcom_mdt_read_metadata() packs what
+ * TrustZone is given as the header (the ELF header and table) followed by the hashes, right after the table,
+ * whenever the two sizes add up to the file: the hash segment's offset field is not believed then (mars'
+ * adsp.mdt says 0x1000 there, while its hashes lie at 948, right after the table).
  * `hashes': its size, or 0.
  */
 static inline bool
@@ -95,7 +98,7 @@ mdt_header_whole(const uint8_t *header, uint32_t count, uint64_t size, uint32_t 
 		}
 	}
 	*hashes = seen == 1 ? found.file_size : 0;
-	return seen == 1 && found.file_size != 0 && found.offset == MDT_ELF_HEADER + (uint64_t)MDT_SEGMENT * count &&
+	return seen == 1 && found.file_size != 0 &&
 	       MDT_ELF_HEADER + (uint64_t)MDT_SEGMENT * count + found.file_size == size;
 }
 

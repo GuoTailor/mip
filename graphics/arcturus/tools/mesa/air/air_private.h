@@ -318,6 +318,8 @@ struct air_ctx {
 
    /* pointer phis between DIFFERENT resources (resolve_pointer_phi), by phi */
    struct hash_table *ptr_phis;
+   /* phis between texture or sampler handles (resolve_pointer_phi_handles), by phi: a leaf index per edge */
+   struct hash_table *choice_phis;
    /* an image's level slots (air_image_level_slots), by binding: base + 1, 0 none; and how many */
    unsigned level_base_plus1[16];
    unsigned level_count[16];

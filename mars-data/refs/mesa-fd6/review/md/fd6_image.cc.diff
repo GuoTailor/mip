@@ -1,0 +1,108 @@
+--- /tmp/mesa-orig/mesa-26.2.5/src/gallium/drivers/freedreno/a6xx/fd6_image.cc	2026-10-14 23:12:24
++++ mesa-26.2.5/src/gallium/drivers/freedreno/a6xx/fd6_image.cc	2026-12-19 08:47:44
+@@ -139,7 +139,14 @@
+     * shader could use variable indexing into the set of UAVs to
+     * get at them.  See piglit arb_shader_image_load_store-invalid.
+     */
+-   if (!set->descriptor[slot][1])
++   bool nonzero = false;
++   for (unsigned i = 0; i < FDL6_TEX_CONST_DWORDS; i++) {
++      if (set->descriptor[slot][i]) {
++         nonzero = true;
++         break;
++      }
++   }
++   if (!nonzero)
+       return;
+ 
+    fd6_descriptor_set_invalidate(set);
+@@ -189,7 +196,9 @@
+    struct fd_shaderimg_stateobj *imgso = &ctx->shaderimg[shader];
+    struct fd6_descriptor_set *set = descriptor_set(ctx, shader);
+ 
+-   fd_cs cs(ctx->batch->submit, 19 * 4);
++   fd_cs cs(ctx->batch->submit, 24 * 4);
++   if (!((struct fd_ringbuffer *)cs))
++      return NULL;
+ 
+    /* Don't re-use a previous descriptor set if appending the
+     * fb-read descriptor, as that can change across batches.
+@@ -229,9 +238,16 @@
+              */
+             FD_BO_GPUREADONLY | FD_BO_CACHED_COHERENT,
+             "%s bindless", _mesa_shader_stage_to_abbrev(shader));
++      if (!set->bo)
++         return NULL;
+       fd_bo_mark_for_dump(set->bo);
+ 
+       uint32_t *desc_buf = (uint32_t *)fd_bo_map(set->bo);
++      if (!desc_buf) {
++         fd_bo_del(set->bo);
++         set->bo = NULL;
++         return NULL;
++      }
+ 
+       memcpy(desc_buf, set->descriptor, sizeof(set->descriptor));
+ 
+@@ -249,6 +265,9 @@
+             };
+             util_dynarray_append(&ctx->batch->fb_read_patches, patch);
+          }
++         /* Keep dedicated bindless_fb_read_sampler slot (63) valid and zeroed. */
++         memset(&desc_buf[(IR3_BINDLESS_DESC_COUNT - 1) * FDL6_TEX_CONST_DWORDS],
++                0, FDL6_TEX_CONST_DWORDS * sizeof(uint32_t));
+       }
+    }
+ 
+@@ -266,10 +285,12 @@
+    cs.attach_bo(set->bo);
+ 
+    if (shader == MESA_SHADER_COMPUTE) {
+-      with_crb (cs, 5) {
+-         crb.add(SP_UPDATE_CNTL(CHIP,
+-            .cs_bindless = CHIP == A6XX ? 0x1f : 0xff,
+-         ));
++      with_crb (cs, 6) {
++         if (CHIP < A8XX) {
++            crb.add(SP_UPDATE_CNTL(CHIP,
++               .cs_bindless = CHIP == A6XX ? 0x1f : 0xff,
++            ));
++         }
+          crb.add(SP_CS_BINDLESS_BASE_DESCRIPTOR(CHIP,
+             idx, .desc_size = BINDLESS_DESCRIPTOR_64B, .bo = set->bo,
+          ));
+@@ -279,6 +300,8 @@
+                idx, .desc_size = BINDLESS_DESCRIPTOR_64B, .bo = set->bo,
+             ));
+          }
++         if (CHIP >= A8XX)
++            crb.add(A6XX_SP_CS_BINDLESS_INVALIDATE(.dword = 0xff));
+       }
+ 
+       if ((CHIP < A8XX) && bufso->enabled_mask) {
+@@ -313,10 +336,12 @@
+             ));
+       }
+    } else {
+-      with_crb (cs, 5) {
+-         crb.add(SP_UPDATE_CNTL(CHIP,
+-            .gfx_bindless = CHIP == A6XX ? 0x1f : 0xff,
+-         ));
++      with_crb (cs, 6) {
++         if (CHIP < A8XX) {
++            crb.add(SP_UPDATE_CNTL(CHIP,
++               .gfx_bindless = CHIP == A6XX ? 0x1f : 0xff,
++            ));
++         }
+          crb.add(SP_GFX_BINDLESS_BASE_DESCRIPTOR(CHIP,
+             idx, .desc_size = BINDLESS_DESCRIPTOR_64B, .bo = set->bo,
+          ));
+@@ -325,6 +350,8 @@
+                idx, .desc_size = BINDLESS_DESCRIPTOR_64B, .bo = set->bo,
+             ));
+          }
++         if (CHIP >= A8XX)
++            crb.add(A6XX_SP_GFX_BINDLESS_INVALIDATE(.dword = 0xff));
+       }
+ 
+       if ((CHIP < A8XX) && bufso->enabled_mask) {

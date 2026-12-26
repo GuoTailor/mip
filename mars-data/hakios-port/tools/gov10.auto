@@ -1,0 +1,23 @@
+wait 5
+battery 20
+shot gov10-home
+cmd sysctl kern.hakios.battery_current_ma sysctl hw.backlight.level sysctl kern.hakios.policy4_mhz
+wait 15
+cmd sysctl kern.hakios.battery_current_ma sysctl hw.backlight.shown sysctl kern.hakios.policy4_mhz
+cmd sysctl hw.backlight.level 200
+wait 15
+cmd sysctl kern.hakios.battery_current_ma sysctl hw.backlight.shown sysctl kern.hakios.policy4_mhz
+cmd sysctl hw.backlight.level 0
+wait 15
+cmd sysctl kern.hakios.battery_current_ma sysctl hw.backlight.shown sysctl kern.hakios.policy4_mhz
+cmd sysctl hw.backlight.level 600
+wait 15
+cmd sysctl kern.hakios.battery_current_ma sysctl hw.backlight.shown sysctl kern.hakios.policy4_mhz
+cmd sysctl hw.backlight.power 0
+wait 15
+cmd sysctl kern.hakios.battery_current_ma sysctl hw.backlight.power sysctl kern.hakios.policy4_mhz
+cmd sysctl hw.backlight.power 1
+wait 10
+cmd sysctl kern.hakios.battery_current_ma sysctl hw.backlight.power sysctl kern.hakios.gpu_speed_mhz
+shot gov10-idle
+log gov10

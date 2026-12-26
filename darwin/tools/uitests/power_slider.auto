@@ -1,0 +1,20 @@
+# Power menu / shutdown slider: open it, move the slider part way and back (never past the
+# shut-down threshold), and require that no GPU texture allocation is refused.
+wait 3
+shot power-before
+cmd button lock volup 1500
+wait 6
+shot power-menu
+log power-menu
+cmd drag 0.28 0.169 0.45 0.169 800 0 100
+cmd drag 0.45 0.169 0.28 0.169 800 0 100
+cmd drag 0.28 0.169 0.45 0.169 800 0 100
+cmd drag 0.45 0.169 0.28 0.169 800 0 100
+wait 2
+shot power-after
+log power-slider
+cmd tap 0.5 0.805
+wait 2
+shot power-closed
+check
+expect-no "ArcturusEngine"

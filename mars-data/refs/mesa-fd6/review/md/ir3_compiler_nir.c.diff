@@ -1,0 +1,57 @@
+--- /tmp/mesa-orig/mesa-26.2.5/src/freedreno/ir3/ir3_compiler_nir.c	2026-10-14 23:12:24
++++ mesa-26.2.5/src/freedreno/ir3/ir3_compiler_nir.c	2026-12-19 08:47:44
+@@ -410,6 +410,13 @@
+          set_cat1_round(cov.rpts, nrpt, ROUND_EVEN);
+       else if (rounding_mode == nir_rounding_mode_rtz)
+          set_cat1_round(cov.rpts, nrpt, ROUND_ZERO);
++      else
++         /* Nothing declared a mode, and the field defaults to ROUND_ZERO,
++          * which is truncation. IEEE-754, GLSL and OpenCL all require
++          * round-to-nearest-even here, so ask for it rather than letting the
++          * hardware's own default stand.
++          */
++         set_cat1_round(cov.rpts, nrpt, ROUND_EVEN);
+    }
+ 
+    return cov;
+@@ -726,6 +733,10 @@
+    case nir_op_fsub:
+       dst = ir3_ADD_F_rpt(b, dst_sz, src[0], 0, src[1], IR3_REG_FNEG);
+       break;
++   case nir_op_ffma:
++      /* A strict fused multiply-add, which the AIR frontend emits for Metal's fma() and for
++       * llvm.fmuladd. No NIR pass lowers it for ir3 (float_mul_add has fmad, not ffma), so it
++       * is emitted as the unfused mad: one more rounding than the source asked for. */
+    case nir_op_fmad:
+       /* The scalar ALU doesn't support mad, so expand to mul+add so that we
+        * don't unnecessarily fall back to non-earlypreamble. This is safe
+@@ -4006,6 +4017,7 @@
+       ctx->so->fb_read = true;
+       if (ctx->compiler->options.bindless_fb_read_descriptor >= 0) {
+          ctx->so->bindless_tex = true;
++         ctx->so->bindless_samp = true;
+          info.flags = IR3_INSTR_B;
+          info.base = ctx->compiler->options.bindless_fb_read_descriptor;
+          struct ir3_instruction *texture, *sampler;
+@@ -4025,7 +4037,9 @@
+                ir3_get_src(ctx, &tex->src[base_index].src)[0];
+             texture = ir3_ADD_U(b, texture, 0, base, 0);
+          }
+-         sampler = create_immed_typed(b, 0, TYPE_U32);
++         int samp_slot = ctx->compiler->options.bindless_fb_read_sampler >= 0 ?
++            ctx->compiler->options.bindless_fb_read_sampler : 0;
++         sampler = create_immed_typed(b, samp_slot, TYPE_U32);
+          info.samp_tex = ir3_collect(b, texture, sampler);
+          info.flags |= IR3_INSTR_S2EN;
+          if (tex->texture_non_uniform) {
+@@ -4039,9 +4053,8 @@
+             ir3_collect(b, create_immed_typed(b, ctx->so->num_samp, TYPE_U16),
+                         create_immed_typed(b, ctx->so->num_samp, TYPE_U16));
+          info.flags = IR3_INSTR_S2EN;
++         ctx->so->num_samp++;
+       }
+-
+-      ctx->so->num_samp++;
+    } else {
+       info = get_tex_samp_tex_src(ctx, tex);
+    }

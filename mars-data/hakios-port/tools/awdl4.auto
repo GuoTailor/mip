@@ -1,0 +1,10 @@
+wait-log 180 bt-uart: identification complete
+wait 20
+cmd ps
+cmd open com.apple.mobileslideshow
+wait 10
+shot photos1
+cmd tail /private/var/tmp/oslog-boot.txt 100
+log awdl4
+battery 20
+stop

@@ -116,26 +116,60 @@ new_should_hactivate(id self, SEL _cmd)
 
 /*
  * ... and the state the daemon actually hands back to clients: wrap
- * -[MobileActivationDaemon getActivationStateWithCompletionBlock:] to say the string it reports (and, if
- * it is not already "Activated", force it), so there is no doubt what the App Store receives.
+ * -[MobileActivationDaemon getActivationStateWithCompletionBlock:] to report @{ @"ActivationState": @"Activated" }.
  *
- * On 27.2 the state is a dictionary and the string read of it ends the daemon at every ask. Left so on
- * purpose for now: with the daemon answering a proper "Activated" dictionary (3f9df847), SpringBoard showed no
- * Hello and Setup drew nothing (runs 145159 to 152330, 3.12); with it ending, both come up (001519, 153403).
+ * The state is a dictionary (the daemon's own method builds it with dictionaryWithObjects:forKeys:count:,
+ * key "ActivationState", value "Activated"/"Unactivated"/"Unavailable"); reading it as a string sent
+ * -[__NSSingleEntryDictionaryI _getCString:maxLength:encoding:], an unrecognized selector that ended
+ * mobileactivationd at every ask. Say what came back (any of the types a dictionary description prints) and
+ * hand the same shape on, activated.
  */
 static void (*old_get_state)(id, SEL, void (^)(id, id));
+
+static id
+activated_state(void)
+{
+	static CFDictionaryRef dict;
+
+	if (dict == NULL) {
+		CFStringRef key = CFStringCreateWithCString(NULL, "ActivationState", kCFStringEncodingUTF8);
+		CFStringRef value = CFStringCreateWithCString(NULL, "Activated", kCFStringEncodingUTF8);
+
+		if (key == NULL || value == NULL) {
+			return NULL;
+		}
+		dict = CFDictionaryCreate(NULL, (const void **)&key, (const void **)&value, 1,
+		    &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+		CFRelease(key);
+		CFRelease(value);
+	}
+	return (id)dict;
+}
 
 static void
 new_get_state(id self, SEL _cmd, void (^block)(id, id))
 {
 	void (^wrapped)(id, id) = ^(id state, id err) {
-		char s[128] = "(nil)";
+		char s[256] = "(nil)";
 
 		if (state != NULL) {
-			CFStringGetCString((CFStringRef)state, s, sizeof(s), kCFStringEncodingUTF8);
+			CFTypeID type = CFGetTypeID((CFTypeRef)state);
+
+			if (type == CFStringGetTypeID()) {
+				CFStringGetCString((CFStringRef)state, s, sizeof(s), kCFStringEncodingUTF8);
+			} else if (type == CFDictionaryGetTypeID() || type == CFArrayGetTypeID()) {
+				CFStringRef d = CFCopyDescription((CFTypeRef)state);
+
+				if (d != NULL) {
+					CFStringGetCString(d, s, sizeof(s), kCFStringEncodingUTF8);
+					CFRelease(d);
+				}
+			} else {
+				snprintf(s, sizeof(s), "<%s>", object_getClassName(state));
+			}
 		}
-		say("hakios: mad: getActivationState -> \"%s\" (err %p); forcing \"Activated\"\n", s, (void *)err);
-		block((id)CFSTR("Activated"), NULL);
+		say("hakios: mad: getActivationState -> \"%s\" (err %p); forcing ActivationState=Activated\n", s, (void *)err);
+		block(activated_state(), NULL);
 	};
 	old_get_state(self, _cmd, wrapped);
 }

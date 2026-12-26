@@ -1,0 +1,229 @@
+wifi: ath11k: QCA6490 (WCN6851) copy-engine profile
+
+The SM8350 boards' QCA6490/WCN6851 uses the vendor QCA6490 copy-engine
+layout rather than the generic WCN6855 hw2.0 tables:
+
+  - CE2 carries 3200-byte WMI buffers on both host and target;
+  - host CE0/CE4 source rings and CE1/CE2/CE5 destination rings use the
+    smaller QCA6490 entry counts; CE7 is disabled;
+  - target CE uses the matching QCA6490 configuration.
+
+The values and the choice to give this revision its own tables come from
+the real-hardware mars iOS 26 port (E:\\ios2mi\\mars-ios26-port,
+tools/hakios-ath11k-profile.py), which validated WiFi data on the same
+SM8350/QCA6490 hardware.
+
+diff --git a/ce.c b/ce.c
+--- a/ce.c
++++ b/ce.c
+@@ -184,6 +184,85 @@
+ 		.src_sz_max = 2048,
+ 		.dest_nentries = 0,
+ 		.send_cb = ath11k_htc_tx_completion_handler,
++	},
++
++	/* CE8: target autonomous hif_memcpy */
++	{
++		.flags = CE_ATTR_FLAGS,
++		.src_nentries = 0,
++		.src_sz_max = 0,
++		.dest_nentries = 0,
++	},
++
++};
++
++const struct ce_attr ath11k_host_ce_config_qca6490[] = {
++	/* CE0: host->target HTC control and raw streams */
++	{
++		.flags = CE_ATTR_FLAGS,
++		.src_nentries = 32,
++		.src_sz_max = 2048,
++		.dest_nentries = 0,
++	},
++
++	/* CE1: target->host HTT + HTC control */
++	{
++		.flags = CE_ATTR_FLAGS,
++		.src_nentries = 0,
++		.src_sz_max = 2048,
++		.dest_nentries = 32,
++		.recv_cb = ath11k_htc_rx_completion_handler,
++	},
++
++	/* CE2: target->host WMI */
++	{
++		.flags = CE_ATTR_FLAGS,
++		.src_nentries = 0,
++		.src_sz_max = 3200,
++		.dest_nentries = 32,
++		.recv_cb = ath11k_htc_rx_completion_handler,
++	},
++
++	/* CE3: host->target WMI (mac0) */
++	{
++		.flags = CE_ATTR_FLAGS,
++		.src_nentries = 32,
++		.src_sz_max = 2048,
++		.dest_nentries = 0,
++		.send_cb = ath11k_htc_tx_completion_handler,
++	},
++
++	/* CE4: host->target HTT */
++	{
++		.flags = CE_ATTR_FLAGS | CE_ATTR_DIS_INTR,
++		.src_nentries = 256,
++		.src_sz_max = 256,
++		.dest_nentries = 0,
++	},
++
++	/* CE5: target->host pktlog */
++	{
++		.flags = CE_ATTR_FLAGS,
++		.src_nentries = 0,
++		.src_sz_max = 2048,
++		.dest_nentries = 32,
++		.recv_cb = ath11k_dp_htt_htc_t2h_msg_handler,
++	},
++
++	/* CE6: target autonomous hif_memcpy */
++	{
++		.flags = CE_ATTR_FLAGS | CE_ATTR_DIS_INTR,
++		.src_nentries = 0,
++		.src_sz_max = 0,
++		.dest_nentries = 0,
++	},
++
++	/* CE7: host-to-host only on this target */
++	{
++		.flags = CE_ATTR_FLAGS | CE_ATTR_DIS_INTR,
++		.src_nentries = 0,
++		.src_sz_max = 0,
++		.dest_nentries = 0,
+ 	},
+ 
+ 	/* CE8: target autonomous hif_memcpy */
+diff --git a/ce.h b/ce.h
+--- a/ce.h
++++ b/ce.h
+@@ -191,6 +191,7 @@
+ 
+ extern const struct ce_attr ath11k_host_ce_config_ipq8074[];
+ extern const struct ce_attr ath11k_host_ce_config_qca6390[];
++extern const struct ce_attr ath11k_host_ce_config_qca6490[];
+ extern const struct ce_attr ath11k_host_ce_config_qcn9074[];
+ 
+ void ath11k_ce_cleanup_pipes(struct ath11k_base *ab);
+diff --git a/hw.c b/hw.c
+--- a/hw.c
++++ b/hw.c
+@@ -1713,6 +1713,99 @@
+ 	/* CE 9, 10, 11 are used by MHI driver */
+ };
+ 
++const struct ce_pipe_config ath11k_target_ce_config_wlan_qca6490[] = {
++	/* CE0: host->target HTC control and raw streams */
++	{
++		.pipenum = __cpu_to_le32(0),
++		.pipedir = __cpu_to_le32(PIPEDIR_OUT),
++		.nentries = __cpu_to_le32(32),
++		.nbytes_max = __cpu_to_le32(2048),
++		.flags = __cpu_to_le32(CE_ATTR_FLAGS),
++		.reserved = __cpu_to_le32(0),
++	},
++
++	/* CE1: target->host HTT + HTC control */
++	{
++		.pipenum = __cpu_to_le32(1),
++		.pipedir = __cpu_to_le32(PIPEDIR_IN),
++		.nentries = __cpu_to_le32(32),
++		.nbytes_max = __cpu_to_le32(2048),
++		.flags = __cpu_to_le32(CE_ATTR_FLAGS),
++		.reserved = __cpu_to_le32(0),
++	},
++
++	/* CE2: target->host WMI */
++	{
++		.pipenum = __cpu_to_le32(2),
++		.pipedir = __cpu_to_le32(PIPEDIR_IN),
++		.nentries = __cpu_to_le32(32),
++		.nbytes_max = __cpu_to_le32(3200),
++		.flags = __cpu_to_le32(CE_ATTR_FLAGS),
++		.reserved = __cpu_to_le32(0),
++	},
++
++	/* CE3: host->target WMI */
++	{
++		.pipenum = __cpu_to_le32(3),
++		.pipedir = __cpu_to_le32(PIPEDIR_OUT),
++		.nentries = __cpu_to_le32(32),
++		.nbytes_max = __cpu_to_le32(2048),
++		.flags = __cpu_to_le32(CE_ATTR_FLAGS),
++		.reserved = __cpu_to_le32(0),
++	},
++
++	/* CE4: host->target HTT */
++	{
++		.pipenum = __cpu_to_le32(4),
++		.pipedir = __cpu_to_le32(PIPEDIR_OUT),
++		.nentries = __cpu_to_le32(256),
++		.nbytes_max = __cpu_to_le32(256),
++		.flags = __cpu_to_le32(CE_ATTR_FLAGS | CE_ATTR_DIS_INTR),
++		.reserved = __cpu_to_le32(0),
++	},
++
++	/* CE5: target->host Pktlog */
++	{
++		.pipenum = __cpu_to_le32(5),
++		.pipedir = __cpu_to_le32(PIPEDIR_IN),
++		.nentries = __cpu_to_le32(32),
++		.nbytes_max = __cpu_to_le32(2048),
++		.flags = __cpu_to_le32(CE_ATTR_FLAGS),
++		.reserved = __cpu_to_le32(0),
++	},
++
++	/* CE6: Reserved for target autonomous hif_memcpy */
++	{
++		.pipenum = __cpu_to_le32(6),
++		.pipedir = __cpu_to_le32(PIPEDIR_INOUT),
++		.nentries = __cpu_to_le32(32),
++		.nbytes_max = __cpu_to_le32(16384),
++		.flags = __cpu_to_le32(CE_ATTR_FLAGS),
++		.reserved = __cpu_to_le32(0),
++	},
++
++	/* CE7 used only by Host */
++	{
++		.pipenum = __cpu_to_le32(7),
++		.pipedir = __cpu_to_le32(PIPEDIR_INOUT_H2H),
++		.nentries = __cpu_to_le32(0),
++		.nbytes_max = __cpu_to_le32(0),
++		.flags = __cpu_to_le32(CE_ATTR_FLAGS | CE_ATTR_DIS_INTR),
++		.reserved = __cpu_to_le32(0),
++	},
++
++	/* CE8 target->host used only by IPA */
++	{
++		.pipenum = __cpu_to_le32(8),
++		.pipedir = __cpu_to_le32(PIPEDIR_INOUT),
++		.nentries = __cpu_to_le32(32),
++		.nbytes_max = __cpu_to_le32(16384),
++		.flags = __cpu_to_le32(CE_ATTR_FLAGS),
++		.reserved = __cpu_to_le32(0),
++	},
++	/* CE 9, 10, 11 are used by MHI driver */
++};
++
+ /* Map from service/endpoint to Copy Engine.
+  * This table is derived from the CE_PCI TABLE, above.
+  * It is passed to the Target at startup for use by firmware.
+diff --git a/core.h b/core.h
+--- a/core.h
++++ b/core.h
+@@ -1259,6 +1259,7 @@
+ extern const struct service_to_pipe ath11k_target_service_to_ce_map_wlan_ipq6018[];
+ 
+ extern const struct ce_pipe_config ath11k_target_ce_config_wlan_qca6390[];
++extern const struct ce_pipe_config ath11k_target_ce_config_wlan_qca6490[];
+ extern const struct service_to_pipe ath11k_target_service_to_ce_map_wlan_qca6390[];
+ 
+ extern const struct ce_pipe_config ath11k_target_ce_config_wlan_ipq5018[];

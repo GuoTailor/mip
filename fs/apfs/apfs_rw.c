@@ -1965,15 +1965,55 @@ apfs_rw_readlink(struct vnop_readlink_args *ap)
 
 /*
  * APFS's "mark purgeable" (PosterBoard asks it of its whole store and fails without it): taken, nothing done.
- * SPOTLIGHT_IOC_GET_MOUNT_TIME / _GET_LAST_MTIME: fseventsd's. RAMFSIOC_GET/SET_DOCID and _GENCOUNT: a file's
- * document ID and write generation, read and put back by var_store (the memory filesystem's numbers, kept: what
- * moves the data volume from its archive into this volume uses them). F_FULLFSYNC and F_BARRIERFSYNC: a commit.
+ * FSIOC_CAS_BSDFLAGS: VFS's compare-and-swap of a file's BSD flags; revisiond sets UF_TRACKED this way on every
+ * item FileProvider's LocalStorage extension creates, and without an answer creating the "Downloads" folder
+ * fails with ENOTTY. APFS's "maintain directory stats" ('J' 2): FileProvider's LocalStorage extension sends it
+ * for package items before it hands out their identifier; no directory stats are kept, so accepted and nothing
+ * kept. The FileProvider sync-root calls ('J' 72 set and get, 'J' 74 for the nearest sync-root ancestor): the
+ * LocalStorage domain behind "On My iPhone" marks its "File Provider Storage" directory as a sync root and
+ * checks every item against it; without an answer its root item does not exist and Safari downloads have no
+ * destination. The mark is saved in the inode. SPOTLIGHT_IOC_GET_MOUNT_TIME / _GET_LAST_MTIME: fseventsd's.
+ * RAMFSIOC_GET/SET_DOCID and _GENCOUNT: a file's document ID and write generation, read and put back by
+ * var_store (the memory filesystem's numbers, kept: what moves the data volume from its archive into this
+ * volume uses them). F_FULLFSYNC and F_BARRIERFSYNC: a commit.
  */
+#define RW_APFSIOC_MAINTAIN_DIR_STATS   _IOW('J', 2, uint64_t)
 #define RW_APFSIOC_MARK_PURGEABLE       _IOWR('J', 68, uint64_t)
+#define RW_APFSIOC_SET_SYNCROOT         _IOW('J', 72, uint32_t)
+#define RW_APFSIOC_GET_SYNCROOT         _IOR('J', 72, uint32_t)
+#define RW_APFSIOC_PARENT_SYNCROOT      _IOR('J', 74, uint64_t)
 #define RAMFSIOC_GET_DOCID              _IOR('r', 1, uint32_t)
 #define RAMFSIOC_SET_DOCID              _IOW('r', 2, uint32_t)
 #define RAMFSIOC_GET_GENCOUNT           _IOR('r', 3, uint32_t)
 #define RAMFSIOC_SET_GENCOUNT           _IOW('r', 4, uint32_t)
+
+/* The nearest proper ancestor of NODE's directory that is a sync root, 0 when there is none. */
+static uint64_t
+rw_parent_syncroot(struct apfs_rwmount *rm, struct apfs_rwnode *node)
+{
+	struct apfs_fs_inode st;
+	uint64_t at = 0, found = 0;
+
+	rw_lock_shared(rm);
+	if (apfs_fs_stat(&rm->rm_v, node->n_id, &st) == 0) {
+		at = st.parent;
+		for (int depth = 0; depth < 512 && at >= APFS_ROOT_DIR_INO_NUM; depth++) {
+			if (apfs_fs_stat(&rm->rm_v, at, &st) != 0) {
+				break;
+			}
+			if (st.internal_flags & APFS_INODE_IS_SYNC_ROOT) {
+				found = at;
+				break;
+			}
+			if (at == APFS_ROOT_DIR_INO_NUM) {
+				break;
+			}
+			at = st.parent;
+		}
+	}
+	rw_unlock_shared(rm);
+	return found;
+}
 
 static int
 apfs_rw_ioctl(struct vnop_ioctl_args *ap)
@@ -1987,6 +2027,72 @@ apfs_rw_ioctl(struct vnop_ioctl_args *ap)
 
 	switch (ap->a_command) {
 	case RW_APFSIOC_MARK_PURGEABLE:
+	case RW_APFSIOC_MAINTAIN_DIR_STATS:
+		return 0;
+	/*
+	 * The protection version of the volume: APFS's is 5. FileProvider's local storage provider opens
+	 * each item and asks this (fcntl F_GETPROTECTIONLEVEL, 77) to build its VFSItem; ENOTTY there fails
+	 * the item and Safari will not import a download into Files ("can't obtain VFSItem ... [25]").
+	 */
+	case F_GETPROTECTIONLEVEL:
+		*value = 5;
+		return 0;
+	case FSIOC_CAS_BSDFLAGS: {
+		struct fsioc_cas_bsdflags *cas = (struct fsioc_cas_bsdflags *)(void *)ap->a_data;
+
+		rw_lock(rm);
+		if ((error = rw_may_change(rm, 0)) == 0 && (error = (node->n_gone ? ENOENT : 0)) == 0 &&
+		    (error = apfs_fs_stat(&rm->rm_v, node->n_id, &st)) == 0) {
+			cas->actual_flags = st.bsd_flags;
+			if (cas->actual_flags == cas->expected_flags) {
+				uint32_t mask = APFS_SET_FLAGS;
+
+				bzero(&a, sizeof(a));
+				a.bsd_flags = cas->new_flags;
+				/* (a file here is never compressed: the flag would make it read as empty) */
+				if ((a.bsd_flags & UF_COMPRESSED) && !(st.bsd_flags & UF_COMPRESSED)) {
+					a.bsd_flags &= ~(uint32_t)UF_COMPRESSED;
+				}
+				if ((a.bsd_flags & UF_TRACKED) && st.docid == 0) {
+					a.docid = rw_new_docid(rm);
+					mask |= APFS_SET_DOCID;
+				}
+				rw_begin(rm);
+				error = rw_changed(rm, apfs_fs_setattr(&rm->rm_v, node->n_id, mask, &a),
+				    "changing flags");
+			}
+		}
+		rw_unlock(rm);
+		return error;
+	}
+	case RW_APFSIOC_SET_SYNCROOT:
+		if (!vnode_isdir(ap->a_vp)) {
+			return ENOTDIR;
+		}
+		bzero(&a, sizeof(a));
+		if (*value != 0) {
+			a.iflags_on = APFS_INODE_IS_SYNC_ROOT;
+		} else {
+			a.iflags_off = APFS_INODE_IS_SYNC_ROOT;
+		}
+		rw_lock(rm);
+		if ((error = rw_may_change(rm, 0)) == 0 && (error = (node->n_gone ? ENOENT : 0)) == 0) {
+			rw_begin(rm);
+			error = rw_changed(rm, apfs_fs_setattr(&rm->rm_v, node->n_id, APFS_SET_IFLAGS, &a),
+			    "setting a sync root");
+		}
+		rw_unlock(rm);
+		return error;
+	case RW_APFSIOC_GET_SYNCROOT:
+		rw_lock_shared(rm);
+		error = apfs_fs_stat(&rm->rm_v, node->n_id, &st);
+		rw_unlock_shared(rm);
+		if (error == 0) {
+			*value = (st.internal_flags & APFS_INODE_IS_SYNC_ROOT) != 0;
+		}
+		return error;
+	case RW_APFSIOC_PARENT_SYNCROOT:
+		*(uint64_t *)(void *)ap->a_data = rw_parent_syncroot(rm, node);
 		return 0;
 	case SPOTLIGHT_IOC_GET_MOUNT_TIME:
 		*value = rm->rm_mount_time;

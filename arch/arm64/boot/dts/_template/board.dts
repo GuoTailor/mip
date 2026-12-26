@@ -240,7 +240,8 @@
 		// hang-cycles = <0x3ffff>;     // adreno-gpulist.h: hang_detect_cycles
 		// uche-cmdq-config = <0x66906>; // written to UCHE_CMDQ_CONFIG if given
 		// speed-fuse = <0x1e1>;        // qcom,gpu-speed-bin: its place in the fuses
-		// gaming-fuse = <0x1ed>;       // qcom,gpu-gaming-bin
+		// speed-fuse-bits = <3>;       // SM8350: one byte, bits 5..7 (the qfprom cell's bits); left out: SC7280's two bytes, 8 bits
+		// gaming-fuse = <0x1ed>;       // qcom,gpu-gaming-bin (0: the device tree has none)
 		// highest-bank-bit = <14>;     // qcom,highest-bank-bit; 14 with LPDDR4X whatever the tree says (a6xx_init)
 		// gcc-debug-gpucc = <0x13c>;   // the GPU clock controller in GCC's debug multiplexer (Linux's debugcc)
 		// zap-must-authenticate;       // stop when TrustZone does not confirm the zap shader. Without it the driver

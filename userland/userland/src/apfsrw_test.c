@@ -7,7 +7,7 @@
  *
  *   apfsrw_test DIR OPS [SEED] [TEMPLATE]
  *
- * DIR (made if missing) is where /dev/ufs_darwin_var is mounted read-write for the test; the device gets the empty
+ * DIR (made if missing) is where /dev/ufs_darwin_data is mounted read-write for the test; the device gets the empty
  * volume of TEMPLATE first if its block 0 is no container (tools/apfs/mkvarapfs.py's file). Everything the
  * test makes is under DIR/t; what was there is removed first. Exit status 0: no difference anywhere.
  */
@@ -29,8 +29,8 @@
 #include <sys/xattr.h>
 #include <unistd.h>
 
-#define DEV     "/dev/ufs_darwin_var"
-#define RAW     "/dev/rufs_darwin_var"
+#define DEV     "/dev/ufs_darwin_data"
+#define RAW     "/dev/rufs_darwin_data"
 #define NF      160
 #define ND      12
 #define MAXSZ   (600 * 1024)

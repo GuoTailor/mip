@@ -114,6 +114,34 @@ std::unique_ptr<Bo> Gpu::newBo(uint64_t size, uint32_t flags, int* error, bool z
     return bo;
 }
 
+std::unique_ptr<Bo> Gpu::newHostBo(uint64_t address, uint64_t bytes, uint32_t flags, int* error) {
+    *error = 0;
+    if (address == 0 || (address & 4095) != 0 || bytes == 0) {
+        *error = EINVAL;
+        return nullptr;
+    }
+    HakiosHost h{};
+    h.address = address;
+    h.bytes = bytes;
+    h.flags = flags & kBoGpuReadOnly;
+    if ((*error = t_->call(kHakiosHost, &h, sizeof(h))) != 0) {
+        return nullptr;
+    }
+    MsmGemInfo info{};
+    info.handle = h.handle;
+    info.info = kInfoGetIova;
+    if ((*error = t_->call(kGemInfo, &info, sizeof(info))) != 0) {
+        DrmGemClose c{h.handle, 0};
+        t_->call(kGemClose, &c, sizeof(c));
+        return nullptr;
+    }
+    // (the size the kernel wired: whole pages; the caller's own memory is the mapping, nothing to map or unmap)
+    const uint64_t size = (bytes + 4095) & ~4095ull;
+    std::unique_ptr<Bo> bo(new Bo(*this, h.handle, size, info.value, reinterpret_cast<void*>(uintptr_t(address)), flags));
+    bo->host_ = true;
+    return bo;
+}
+
 std::unique_ptr<Bo> Gpu::surfaceBo(uint32_t surfaceId, SurfaceInfo* out, int* error) {
     HakiosSurface s{};
     s.surface = surfaceId;
@@ -183,7 +211,7 @@ void Gpu::release(Bo& bo) {
         }
         if (!bo.owned_) return;
     }
-    if (bo.cpu_ != nullptr) {
+    if (bo.cpu_ != nullptr && !bo.host_) {
         t_->unmap(bo.handle_, bo.cpu_);
     }
     DrmGemClose c{bo.handle_, 0};

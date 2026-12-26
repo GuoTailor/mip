@@ -90,13 +90,17 @@ bool arcturus_engine_chip_known(uint32_t chip);
 /* (for the tests: a device on the fake GPU, which runs the packets in this process) */
 arcturus_engine_device *arcturus_engine_open_fake(void);
 void arcturus_engine_close(arcturus_engine_device *device);
-/* the chip id (0x06030500 on the phone: the kernel's GPU_ID is 0, the chip id is what names the GPU) */
+/* the chip id (0x06060001 on the phone: the kernel's GPU_ID is 0, the chip id is what names the GPU) */
 uint64_t arcturus_engine_gpu_id(arcturus_engine_device *device);
 /* whether kernels can be compiled in this build (MESA=1); without it arcturus_engine_kernel_compile* refuse by name */
 int arcturus_engine_has_compiler(void);
 
 arcturus_engine_buffer *arcturus_engine_buffer_new(arcturus_engine_device *device, uint64_t length);
 arcturus_engine_buffer *arcturus_engine_buffer_new_unzeroed(arcturus_engine_device *device, uint64_t length);
+/* the caller's own memory (ADDRESS on a 4 KB page, LENGTH bytes) as a buffer without copying it: the kernel wires those
+ * pages into the GPU (BoardGPU kHakiosHost). contents() is ADDRESS; the caller keeps the memory until the buffer is
+ * freed. NULL with the reason when the address is not page-aligned or the kernel refuses the pages. */
+arcturus_engine_buffer *arcturus_engine_buffer_new_host(arcturus_engine_device *device, void *address, uint64_t length);
 void arcturus_engine_buffer_free(arcturus_engine_buffer *buffer);
 void *arcturus_engine_buffer_contents(arcturus_engine_buffer *buffer);
 uint64_t arcturus_engine_buffer_length(arcturus_engine_buffer *buffer);
@@ -578,6 +582,9 @@ void arcturus_engine_cb_skip_refused(arcturus_engine_cb *cb, int on);
  * passes timed is returned, -1 for an I past them (any pointer may be NULL) */
 void arcturus_engine_cb_set_profile(arcturus_engine_cb *cb, int on);
 int arcturus_engine_cb_pass_time(arcturus_engine_cb *cb, unsigned i, unsigned *kind, unsigned *width, unsigned *height, unsigned *draws, double *us);
+/* pass I's two GPU counter stamps (the same clock as us), to place the passes on the GPU's timeline and see the gaps
+ * between them; the count of passes timed is returned, -1 past them */
+int arcturus_engine_cb_pass_at(arcturus_engine_cb *cb, unsigned i, double *startUs, double *endUs);
 /* what CB holds so far (CommandBuffer::counts): passes opened, draws, dispatches, copies and clears; any pointer NULL */
 void arcturus_engine_cb_counts(arcturus_engine_cb *cb, unsigned *passes, unsigned *draws, unsigned *dispatches, unsigned *copies, unsigned *clears);
 /* of CB's GMEM passes, those binned by the hardware first (0 once a visibility stream overran: CommandQueue::binningOk) */
@@ -595,6 +602,8 @@ void arcturus_engine_cb_set_gmem_min_draws(arcturus_engine_cb *cb, unsigned draw
 void arcturus_engine_cb_set_gmem_max_tiles(arcturus_engine_cb *cb, unsigned tiles);
 /* CB's GMEM passes binned by the hardware first, each tile drawing only the draws that reach it (CommandBuffer::setGmemBinning) */
 void arcturus_engine_cb_set_gmem_binning(arcturus_engine_cb *cb, int on);
+/* a CP_WAIT_FOR_IDLE after each tile's stores in CB's GMEM passes (CommandBuffer::setTileWfi; on by default) */
+void arcturus_engine_cb_set_tile_wfi(arcturus_engine_cb *cb, int on);
 /* every fragment texture of CB's draws the null texture (CommandBuffer::setNullFsTextures): for measuring only */
 void arcturus_engine_cb_set_null_fs_textures(arcturus_engine_cb *cb, int on);
 /* each draw of CB's sysmem passes timed alone (CommandBuffer::setProfileDraws, before anything is recorded) and, once it
@@ -630,6 +639,13 @@ int arcturus_engine_cb_dispatch(arcturus_engine_cb *cb, arcturus_engine_kernel *
  * write usage where the kernel writes. arcturus_engine_cb_dispatch is this with no textures and no samplers. */
 int arcturus_engine_cb_dispatch2(arcturus_engine_cb *cb, arcturus_engine_kernel *kernel, const unsigned groups[3], const unsigned threads[3],
     arcturus_engine_buffer *const *buffers, const uint64_t *offsets, unsigned count,
+    arcturus_engine_texture *const *textures, unsigned texture_count,
+    arcturus_engine_sampler *const *samplers, unsigned sampler_count);
+/* dispatchThreads:threadsPerThreadgroup: a non-uniform grid: GROUPS threadgroups of THREADS as arcturus_engine_cb_dispatch2
+ * (the caller rounds GRID up into GROUPS), of which only the GRID[i] threads along each axis are active -- the threads of
+ * each last group past them are masked off (a grid of 0 along an axis: whole groups, every thread active). */
+int arcturus_engine_cb_dispatch_grid(arcturus_engine_cb *cb, arcturus_engine_kernel *kernel, const unsigned groups[3], const unsigned grid[3],
+    const unsigned threads[3], arcturus_engine_buffer *const *buffers, const uint64_t *offsets, unsigned count,
     arcturus_engine_texture *const *textures, unsigned texture_count,
     arcturus_engine_sampler *const *samplers, unsigned sampler_count);
 /* dispatchThreadgroupsWithIndirectBuffer:indirectBufferOffset:threadsPerThreadgroup:: as arcturus_engine_cb_dispatch2

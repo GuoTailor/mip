@@ -1,0 +1,40 @@
+wait 2
+shot boot-home
+battery 20
+cmd swipe 0.5 0.99 0.5 0.4 200 wait 2
+wait 2
+cmd kill Photos
+wait 2
+cmd open com.apple.maps
+wait 10
+shot maps0
+cmd swipe 0.2 0.003 0.2 0.6 wait 1
+wait 1
+shot nc-open
+cmd swipe 0.5 0.99 0.5 0.3 200 wait 1
+wait 2
+shot maps1
+cmd swipe 0.2 0.003 0.2 0.6 wait 1
+wait 1
+cmd swipe 0.5 0.99 0.5 0.3 200 wait 1
+wait 2
+cmd swipe 0.2 0.003 0.2 0.6 wait 1
+wait 1
+cmd swipe 0.5 0.99 0.5 0.3 200 wait 1
+wait 2
+shot maps2
+cmd swipe 0.2 0.003 0.2 0.6 wait 1
+wait 1
+cmd swipe 0.5 0.99 0.5 0.3 200 wait 1
+wait 2
+cmd swipe 0.2 0.003 0.2 0.6 wait 1
+wait 1
+cmd swipe 0.5 0.99 0.5 0.3 200 wait 1
+wait 2
+cmd swipe 0.2 0.003 0.2 0.6 wait 1
+wait 1
+cmd swipe 0.5 0.99 0.5 0.3 200 wait 1
+wait 2
+shot maps3
+log ncfix
+check

@@ -59,6 +59,7 @@ extern void hakios_haptic_quiesce(void);
 extern void hakios_imu_quiesce(void);
 extern void hakios_goodix_quiesce(void);
 extern void hakios_fts_quiesce(void);
+extern void hakios_stfts_quiesce(void);
 extern void hakios_ft5x06_quiesce(void);
 extern void hakios_torch_quiesce(void);
 extern void hakios_bt_wcn6750_quiesce(void);
@@ -112,6 +113,16 @@ static char     loader_log_scratch[LOADER_LOG_RING];
 static uint32_t loader_log_lock;
 static bool     loader_log_lock_broken;
 
+/*
+ * Stop feeding the hypervisor's watchdog once a return to the loader has been asked for: the way
+ * out should take seconds, and one that hangs must not keep the machine alive (the loader cannot
+ * be reached and the timer that feeds the watchdog is still running). With this set, a hung
+ * return ends in the watchdog's reset.
+ */
+volatile uint32_t hakios_wdt_quiet;
+
+static void hv_wdt_pet_now(void);
+extern void psci_system_reset(void);
 static void loader_log_put_locked(char c);
 
 /* With interrupts off. true: taken, to be let go of; false: the log is written without it. */
@@ -407,6 +418,9 @@ struct loader_live {
 	 * two change, so that the loader never takes one frame's address with another's geometry */
 	volatile uint64_t screen_seq;
 	volatile uint64_t screen_geometry;
+	uint64_t magic5;                /* "XNULIVE5": the command mailbox follows */
+	volatile uint64_t cmd_seq;      /* the loader's to write, after cmd: a new command is in cmd */
+	volatile char cmd[120];         /* the loader's to write: "oem sh TEXT" from the host, NUL-terminated */
 };
 
 /*
@@ -424,7 +438,39 @@ struct loader_live loader_live = {
 	.magic2 = 0x324556494c554e58ULL, .sound = loader_sound,
 	.magic3 = 0x334556494c554e58ULL,
 	.magic4 = 0x344556494c554e58ULL,
+	.magic5 = 0x354556494c554e58ULL,
 };
+
+/*
+ * The last command the host passed through the loader ("oem sh TEXT") and its sequence number.
+ * The loader writes the text and then the number from its own core without a lock, so the text
+ * is taken only when the number reads the same before and after the copy. 0: no command yet.
+ */
+uint64_t
+hakios_host_command(char *text, size_t size)
+{
+	uint64_t seq = 0;
+
+	if (size == 0) {
+		return 0;
+	}
+	for (int attempt = 0; attempt < 8; attempt++) {
+		size_t n = 0;
+
+		seq = loader_live.cmd_seq;
+		__asm__ volatile ("dmb ish" ::: "memory");
+		while (n + 1 < size && n < sizeof(loader_live.cmd) && loader_live.cmd[n] != 0) {
+			text[n] = loader_live.cmd[n];
+			n++;
+		}
+		text[n] = 0;
+		__asm__ volatile ("dmb ish" ::: "memory");
+		if (loader_live.cmd_seq == seq) {
+			break;
+		}
+	}
+	return seq;
+}
 
 void loader_screen_shown(uint64_t phys);
 void loader_screen_shown_frame(uint64_t phys, uint32_t width, uint32_t height, uint32_t stride);
@@ -592,6 +638,7 @@ loader_return(void)
 {
 	static bool quiescing;
 
+	hakios_wdt_quiet = 1;           /* (see above: a hung return must end in the watchdog's reset) */
 	hakios_ufs_close();             /* no read of the storage in flight from here on */
 #if defined(GENERIC_PSCI_SMP)
 	/*
@@ -626,6 +673,7 @@ loader_return(void)
 	hakios_imu_quiesce();          /* the motion sensor's chip powered down, if it was switched on */
 	hakios_goodix_quiesce();       /* the Goodix touch controller's polling stopped, the chip powered down, if it was powered up */
 	hakios_fts_quiesce();          /* the FocalTech touch controller's polling stopped and the chip powered off, likewise */
+	hakios_stfts_quiesce();        /* ... and the STMicroelectronics FTM5 touch controller */
 	hakios_ft5x06_quiesce();       /* ... and the one on I2C, its bus's pins given back as they were found */
 	hakios_torch_quiesce();        /* the flashlight off, if it was lit */
 	hakios_backlight_quiesce();     /* the panel's light back where the loader expects it */
@@ -729,12 +777,44 @@ hk_stack_snapshot_call(__unused thread_call_param_t p0, __unused thread_call_par
 	hk_stack_snapshot();
 }
 
+/*
+ * The way out must not keep the phone alive when it cannot finish: once a return has begun (the run's
+ * time is up or the host asked for the end), 50 seconds later the firmware is asked to reset the
+ * phone -- if the hypervisor's watchdog has not done it first. The return itself ends in loader_jump
+ * and never comes back here; only a return that hangs reaches this.
+ */
+static thread_call_t loader_return_failsafe_call;
+
+static void
+loader_return_failsafe(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
+{
+	loader_log_puts("\n--- the return to the loader did not finish in 50 s: resetting the phone ---\n");
+	psci_system_reset();
+	for (;;) {
+		__builtin_arm_wfi();
+	}
+}
+
+static void
+loader_return_failsafe_arm(void)
+{
+	uint64_t deadline;
+
+	if (loader_return_failsafe_call != NULL) {
+		clock_interval_to_deadline(50, NSEC_PER_SEC, &deadline);
+		thread_call_enter_delayed(loader_return_failsafe_call, deadline);
+	}
+}
+
 static void
 loader_return_timer(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
 {
 	static const char banner[] = "\n--- loader_return_after expired ---\n";
 	uint32_t cpu = 0, as_panic = 0;
 
+	hakios_wdt_quiet = 1;          /* a return that hangs away from here ends in the watchdog's reset */
+	hv_wdt_pet_now();              /* (the whole timeout from here: the store save and the way out fit in it) */
+	loader_return_failsafe_arm();
 	for (const char *c = banner; *c; c++) {
 		loader_log_putc(*c);
 	}
@@ -785,6 +865,7 @@ loader_return_timer_init(void)
 	uint32_t seconds = 0;
 	uint64_t deadline;
 
+	loader_return_failsafe_call = thread_call_allocate(loader_return_failsafe, NULL);
 	if (!PE_parse_boot_argn("loader_return_after", &seconds, sizeof(seconds)) || seconds == 0) {
 		return;
 	}
@@ -813,6 +894,10 @@ loader_stop_poll(__unused thread_call_param_t p0, __unused thread_call_param_t p
 
 	if (loader_live.stop) {
 		static const char banner[] = "\n--- the host asked for the end of the run: back to the loader ---\n";
+
+		hakios_wdt_quiet = 1;
+		hv_wdt_pet_now();
+		loader_return_failsafe_arm();
 		for (const char *c = banner; *c; c++) {
 			loader_log_putc(*c);
 		}
@@ -848,7 +933,7 @@ STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, loader_stop_poll_init);
 static thread_call_t hv_wdt_call;
 static uint32_t hv_wdt_enabled;
 
-#define MEMORY_REPORT_BEATS     6               /* a line about memory every so many heartbeats */
+#define MEMORY_REPORT_BEATS     3               /* a line about memory every so many heartbeats */
 
 extern unsigned int memorystatus_available_pages;
 /* xnu-12377 keeps the jetsam thresholds behind these; the old memorystatus_available_pages_critical
@@ -902,10 +987,16 @@ memory_volatile_surfaces(const char *when)
 
 	MiniIOSurfaceVolatile(&idle, &idle_bytes, &marked, &marked_bytes);
 	if (marked != 0) {
-		printf("memory: %u surfaces marked volatile, %u MB, still wired; %u of them idle, %u MB%s\n", marked,
+		char line[200];
+
+		snprintf(line, sizeof(line), "memory: %u surfaces marked volatile, %u MB, still wired; %u of them idle, %u MB%s\n", marked,
 		    (unsigned int)(marked_bytes >> 20), idle, (unsigned int)(idle_bytes >> 20), when);
+		printf("%s", line);
+		loader_log_line(line);
 	}
 }
+
+extern int hakios_gpu_memory_report(char *out, size_t room);
 
 static void
 memory_report(void)
@@ -914,7 +1005,29 @@ memory_report(void)
 
 	hakios_memory_line(line, sizeof(line));
 	printf("%s", line);
+	loader_log_line(line);
 	memory_volatile_surfaces("");
+	{
+		static char report[16384];      /* (not on the stack: this runs on a thread call's small stack) */
+		int n = hakios_gpu_memory_report(report, sizeof(report) - 1);
+
+		if (n > 0) {
+			report[n] = 0;
+			for (char *p = report; *p != 0;) {
+				char *end = strchr(p, '\n');
+				char *next = end != NULL ? end + 1 : p + strlen(p);
+
+				if (end != NULL) {
+					*end = 0;
+				}
+				if (*p != 0) {
+					loader_log_line(p);
+					loader_log_line("\n");
+				}
+				p = next;
+			}
+		}
+	}
 	hakios_adreno_minute();                /* (and how warm the GPU is, if it is in use) */
 }
 
@@ -937,11 +1050,13 @@ memory_short(void)
 	said_at = loader_live.heartbeat;
 	hakios_memory_line(line, sizeof(line));
 	printf("memory short: %s", line);
+	loader_log_line("memory short: ");
+	loader_log_line(line);
 	memory_volatile_surfaces(" (memory short)");
 }
 
 static void
-hv_wdt_feed(void)
+hv_wdt_pet_now(void)
 {
 	if (hv_wdt_enabled) {
 		register uint64_t x0 __asm__("x0") = VIRT_WDT_PET;
@@ -951,6 +1066,14 @@ hv_wdt_feed(void)
 
 		__asm__ volatile ("smc #0" : "+r" (x0), "+r" (x1), "+r" (x2), "+r" (x3) : :
 		    "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17");
+	}
+}
+
+static void
+hv_wdt_feed(void)
+{
+	if (!hakios_wdt_quiet) {
+		hv_wdt_pet_now();
 	}
 }
 
@@ -1038,6 +1161,18 @@ hk_crash_report(const char *name, int pid, int sig)
 	snprintf(line, sizeof(line), "hakios:   x0 %llx x1 %llx x2 %llx x3 %llx x8 %llx x16 %llx\n",
 	    get_saved_state_reg(ss, 0), get_saved_state_reg(ss, 1), get_saved_state_reg(ss, 2),
 	    get_saved_state_reg(ss, 3), get_saved_state_reg(ss, 8), get_saved_state_reg(ss, 16));
+	loader_log_line(line);
+	snprintf(line, sizeof(line), "hakios:   x4 %llx x5 %llx x6 %llx x7 %llx x9 %llx\n",
+	    get_saved_state_reg(ss, 4), get_saved_state_reg(ss, 5), get_saved_state_reg(ss, 6),
+	    get_saved_state_reg(ss, 7), get_saved_state_reg(ss, 9));
+	loader_log_line(line);
+	snprintf(line, sizeof(line), "hakios:   x19 %llx x20 %llx x21 %llx x22 %llx x23 %llx x24 %llx\n",
+	    get_saved_state_reg(ss, 19), get_saved_state_reg(ss, 20), get_saved_state_reg(ss, 21),
+	    get_saved_state_reg(ss, 22), get_saved_state_reg(ss, 23), get_saved_state_reg(ss, 24));
+	loader_log_line(line);
+	snprintf(line, sizeof(line), "hakios:   x25 %llx x26 %llx x27 %llx x28 %llx\n",
+	    get_saved_state_reg(ss, 25), get_saved_state_reg(ss, 26), get_saved_state_reg(ss, 27),
+	    get_saved_state_reg(ss, 28));
 	loader_log_line(line);
 	fp = get_saved_state_fp(ss);
 	for (int i = 0; i < 24 && fp != 0 && (fp & 7) == 0; i++) {

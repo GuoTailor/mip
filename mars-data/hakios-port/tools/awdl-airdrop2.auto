@@ -1,0 +1,21 @@
+wait-log 180 bt-uart: identification complete
+wait 15
+cmd button home
+wait 1
+cmd swipe 0.85 0.005 0.85 0.5 300
+wait 2
+cmd hold 0.30 0.235 800
+wait 2
+cmd tap 0.71 0.31
+wait 1
+cmd tap 0.55 0.343
+wait 4
+shot cc5
+wait 45
+shot cc6
+cmd ps
+cmd grep /private/var/tmp/oslog-boot.txt AirDrop|airdrop|sharingd|wifip2pd|mDNSResponder 80000 1200
+cmd ls /private/var/mobile/Library/Preferences 256
+log airdrop
+battery 10
+stop

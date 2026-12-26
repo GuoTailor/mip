@@ -62,51 +62,56 @@ tell(const char *how)
 	}
 }
 
-static bool
-our_MGGetBoolAnswer(CFStringRef key)
-{
-	CFTypeRef answer;
-	bool yes;
+/*
+ * MGCopyAnswer (8 bytes: mov x1, #0; b <lookup>) and MGGetBoolAnswer (the next 8 bytes) both branch to the same
+ * lookup function, so patch that one rather than the two exported entries: a 16-byte branch stub at MGCopyAnswer
+ * would overwrite MGGetBoolAnswer, and MGGetBoolAnswer's stub would overwrite MGCopyAnswer's literal.
+ * The lookup takes (key, int *answer_type); MGGetBoolAnswer reads the type (0xb is a boolean) from that pointer,
+ * and MGCopyAnswer passes NULL.
+ */
+uintptr_t mg_impl_cont;
+extern CFTypeRef mg_impl_trampoline(CFStringRef key, int *type);
 
-	if (is_island(key)) {
-		tell("MGGetBoolAnswer");
-		return true;
-	}
-	answer = MGCopyAnswerWithError(key, NULL, NULL);
-	yes = answer != NULL && answer == kCFBooleanTrue;
-	if (answer != NULL) {
-		CFRelease(answer);
-	}
-	return yes;
-}
+/* the part of the lookup's prologue a branch stub overwrote (16 bytes: pacibsp, sub sp, stp x24/x23, stp x22/x21) */
+__asm__(
+	".text\n"
+	".p2align 2\n"
+	".globl _mg_impl_trampoline\n"
+	"_mg_impl_trampoline:\n"
+	"  sub sp, sp, #0x70\n"
+	"  stp x24, x23, [sp, #0x30]\n"
+	"  stp x22, x21, [sp, #0x40]\n"
+	"  adrp x16, _mg_impl_cont@PAGE\n"
+	"  ldr x16, [x16, _mg_impl_cont@PAGEOFF]\n"
+	"  br x16\n");
 
 static CFTypeRef
-our_MGCopyAnswer(CFStringRef key)
+our_MGAnswer(CFStringRef key, int *type)
 {
 	if (is_island(key)) {
 		tell("MGCopyAnswer");
+		if (type != NULL) {
+			*type = 0xb;     /* (a boolean answer, what MGGetBoolAnswer expects for kCFBooleanTrue) */
+		}
 		return kCFBooleanTrue;   /* (a constant: the caller's CFRelease of it does nothing) */
 	}
-	return MGCopyAnswerWithError(key, NULL, NULL);
+	return mg_impl_trampoline(key, type);
 }
 
-/* the function at NAME made to branch to TO: its first four words, made writable as a copy of the page */
+/* the function at WHERE made to branch to TO: its first four words, made writable as a copy of the page */
 static bool
-branch(const char *name, const void *to)
+branch(uintptr_t where, uintptr_t target, const char *name)
 {
-	void *at = dlsym(RTLD_DEFAULT, name);
-	uint64_t where, target = (uint64_t)(uintptr_t)ptrauth_strip(to, ptrauth_key_function_pointer);
 	uint32_t words[4] = { 0x58000050, 0xd61f0200, (uint32_t)target, (uint32_t)(target >> 32) };   /* ldr x16, #8; br x16 */
 	vm_address_t page;
 	vm_size_t len;
 	char line[160];
 
-	if (at == NULL) {
+	if (where == 0 || target == 0) {
 		snprintf(line, sizeof(line), "hakios: island: no %s: left alone\n", name);
 		say(line);
 		return false;
 	}
-	where = (uint64_t)(uintptr_t)ptrauth_strip(at, ptrauth_key_function_pointer);
 	page = (vm_address_t)(where & ~(uint64_t)(vm_page_size - 1));
 	len = (vm_size_t)(((where + sizeof(words) + vm_page_size - 1) & ~(uint64_t)(vm_page_size - 1)) - page);
 	if (vm_protect(mach_task_self(), page, len, 0, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY) != KERN_SUCCESS) {
@@ -118,6 +123,25 @@ branch(const char *name, const void *to)
 	vm_protect(mach_task_self(), page, len, 0, VM_PROT_READ | VM_PROT_EXECUTE);
 	sys_icache_invalidate((void *)(uintptr_t)where, sizeof(words));
 	return true;
+}
+
+/* the lookup function MGCopyAnswer's 8-byte tail call jumps to (mov x1, #0; b <there>) */
+static uintptr_t
+mg_lookup_address(void)
+{
+	const uint32_t *code = (const uint32_t *)dlsym(RTLD_DEFAULT, "MGCopyAnswer");
+	uint32_t imm26;
+	int32_t offset;
+
+	if (code == NULL || code[0] != 0xd2800001u || (code[1] & 0xfc000000u) != 0x14000000u) {
+		return 0;
+	}
+	imm26 = code[1] & 0x03ffffffu;
+	if (imm26 & 0x02000000u) {
+		imm26 |= 0xfc000000u;
+	}
+	offset = (int32_t)imm26 * 4;
+	return (uintptr_t)&code[1] + offset;
 }
 
 /*
@@ -396,13 +420,17 @@ island_start(void)
 	if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && strstr(args, "island=0") != NULL) {
 		return;
 	}
-	if (dlsym(RTLD_DEFAULT, "MGCopyAnswerWithError") == NULL) {
-		say("hakios: island: no MGCopyAnswerWithError: MobileGestalt left alone\n");
-		return;
-	}
-	/* (MGCopyAnswer first: our MGGetBoolAnswer goes past both, to MGCopyAnswerWithError) */
-	if (branch("MGCopyAnswer", (const void *)our_MGCopyAnswer) && branch("MGGetBoolAnswer", (const void *)our_MGGetBoolAnswer)) {
-		say("hakios: island: MobileGestalt says DeviceSupportsDynamicIsland\n");
+	{
+		uintptr_t lookup = mg_lookup_address();
+
+		if (lookup != 0) {
+			mg_impl_cont = lookup + 0x10;   /* (past the 16 bytes the stub replaces) */
+			if (branch(lookup, (uintptr_t)(void *)our_MGAnswer, "MGCopyAnswer/MGGetBoolAnswer")) {
+				say("hakios: island: MobileGestalt says DeviceSupportsDynamicIsland\n");
+			}
+		} else {
+			say("hakios: island: no MGCopyAnswer lookup: MobileGestalt left alone\n");
+		}
 	}
 	draw_black();
 	place(args);

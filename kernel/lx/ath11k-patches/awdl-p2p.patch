@@ -1,0 +1,169 @@
+wifi: ath11k: off-channel P2P/AWDL support for WCN6855
+
+Add the driver pieces AWDL needs on the WCN6855 (SM8350 / mars):
+
+  - P2P_DEVICE remain-on-channel passes scan_f_promisc_mode and the
+    off-channel mgmt/data TX scan flags, and bounds the dwell to the
+    requested duration;
+  - mac80211 TX of a P2P_DEVICE off-channel frame (AWDL PSF/MIF and the
+    802.11 data frames carrying awdl0's IPv6 traffic) goes through the
+    WMI management TX path;
+  - unicast off-channel data uses WMI_OFFCHAN_DATA_TX_SEND_CMDID and
+    completes on WMI_OFFCHAN_DATA_TX_COMPLETION_EVENTID;
+  - lx_ath11k_awdl_tx_flush()/lx_ath11k_awdl_pending_tx() let the dwell
+    loop submit queued frames while still on the channel.
+
+--- a/mac.c
++++ b/mac.c
+@@ -6508,8 +6508,24 @@
+ 	queue_work(ar->ab->workqueue_aux, &ar->wmi_mgmt_tx_work);
+ 
+ 	return 0;
++}
++
++/* Run the queued management/off-channel frames now, so their WMI command is
++ * submitted while the AWDL remain-on-channel dwell is still on the channel. */
++void lx_ath11k_awdl_tx_flush(struct ieee80211_hw *hw)
++{
++	struct ath11k *ar = hw->priv;
++
++	flush_work(&ar->wmi_mgmt_tx_work);
+ }
+ 
++int lx_ath11k_awdl_pending_tx(struct ieee80211_hw *hw)
++{
++	struct ath11k *ar = hw->priv;
++
++	return atomic_read(&ar->num_pending_mgmt_tx);
++}
++
+ static void ath11k_mac_op_tx(struct ieee80211_hw *hw,
+ 			     struct ieee80211_tx_control *control,
+ 			     struct sk_buff *skb)
+@@ -6536,7 +6552,9 @@
+ 
+ 	if (info_flags & IEEE80211_TX_CTL_HW_80211_ENCAP) {
+ 		skb_cb->flags |= ATH11K_SKB_HW_80211_ENCAP;
+-	} else if (ieee80211_is_mgmt(hdr->frame_control)) {
++	} else if (ieee80211_is_mgmt(hdr->frame_control) ||
++		   (vif && vif->type == NL80211_IFTYPE_P2P_DEVICE &&
++		    (info_flags & IEEE80211_TX_CTL_TX_OFFCHAN))) {
+ 		is_prb_rsp = ieee80211_is_probe_resp(hdr->frame_control);
+ 		ret = ath11k_mac_mgmt_tx(ar, skb, is_prb_rsp);
+ 		if (ret) {
+@@ -9756,6 +9774,17 @@
+ 	arg->dwell_time_passive = scan_time_msec;
+ 	arg->max_scan_time = scan_time_msec;
+ 	arg->scan_f_passive = 1;
++	/* AWDL sync actions carry a BSSID different from the associated AP, and
++	 * AWDL data frames are sent off-channel without a firmware peer. */
++	if (vif->type == NL80211_IFTYPE_P2P_DEVICE) {
++		arg->scan_f_promisc_mode = 1;
++		arg->scan_f_offchan_mgmt_tx = type == IEEE80211_ROC_TYPE_MGMT_TX;
++		arg->scan_f_offchan_data_tx = arg->scan_f_offchan_mgmt_tx;
++		/* Bound the firmware dwell even if the host cancels late. */
++		arg->dwell_time_active = duration;
++		arg->dwell_time_active_2g = duration;
++		arg->dwell_time_passive = duration;
++	}
+ 	arg->burst_duration = duration;
+ 
+ 	if (!ar->ab->hw_params.single_pdev_only)
+--- a/wmi.c
++++ b/wmi.c
+@@ -119,6 +119,8 @@
+ 		= { .min_len = sizeof(struct wmi_mgmt_rx_hdr) },
+ 	[WMI_TAG_MGMT_TX_COMPL_EVENT]
+ 		= { .min_len = sizeof(struct wmi_mgmt_tx_compl_event) },
++	[WMI_TAG_OFFCHAN_DATA_TX_COMPL_EVENT]
++		= { .min_len = 3 * sizeof(u32) },
+ 	[WMI_TAG_SCAN_EVENT]
+ 		= { .min_len = sizeof(struct wmi_scan_event) },
+ 	[WMI_TAG_PEER_STA_KICKOUT_EVENT]
+@@ -659,8 +661,20 @@
+ 	struct wmi_mgmt_send_params *params;
+ 	struct wmi_tlv *frame_tlv;
+ 	struct sk_buff *skb;
+-	u32 buf_len;
++	struct ieee80211_hdr *hdr = (struct ieee80211_hdr *)frame->data;
++	struct ieee80211_vif *vif = ATH11K_SKB_CB(frame)->vif;
++	bool unicast_data = vif && vif->type == NL80211_IFTYPE_P2P_DEVICE &&
++			    ieee80211_is_data(hdr->frame_control) &&
++			    !is_multicast_ether_addr(hdr->addr1);
++	u32 buf_len, cmd_id;
+ 	int ret, len;
++
++	if (unicast_data &&
++	    !test_bit(WMI_TLV_SERVICE_OFFCHAN_TX_WMI, ar->ab->wmi_ab.svc_map) &&
++	    !test_bit(WMI_TLV_SERVICE_OFFCHAN_DATA_TID_SUPPORT, ar->ab->wmi_ab.svc_map)) {
++		ath11k_dbg(ar->ab, ATH11K_DBG_WMI, "offchannel data tx is not supported\n");
++		return -EOPNOTSUPP;
++	}
+ 
+ 	buf_len = frame->len < WMI_MGMT_SEND_DOWNLD_LEN ?
+ 		  frame->len : WMI_MGMT_SEND_DOWNLD_LEN;
+@@ -674,7 +688,9 @@
+ 		return -ENOMEM;
+ 
+ 	cmd = (struct wmi_mgmt_send_cmd *)skb->data;
+-	cmd->tlv_header = FIELD_PREP(WMI_TLV_TAG, WMI_TAG_MGMT_TX_SEND_CMD) |
++	cmd->tlv_header = FIELD_PREP(WMI_TLV_TAG, unicast_data ?
++				     WMI_TAG_OFFCHAN_DATA_TX_SEND_CMD :
++				     WMI_TAG_MGMT_TX_SEND_CMD) |
+ 			  FIELD_PREP(WMI_TLV_LEN, sizeof(*cmd) - TLV_HDR_SIZE);
+ 	cmd->vdev_id = vdev_id;
+ 	cmd->desc_id = buf_id;
+@@ -702,7 +718,8 @@
+ 		params->tx_params_dword1 |= WMI_TX_PARAMS_DWORD1_CFR_CAPTURE;
+ 	}
+ 
+-	ret = ath11k_wmi_cmd_send(wmi, skb, WMI_MGMT_TX_SEND_CMDID);
++	cmd_id = unicast_data ? WMI_OFFCHAN_DATA_TX_SEND_CMDID : WMI_MGMT_TX_SEND_CMDID;
++	ret = ath11k_wmi_cmd_send(wmi, skb, cmd_id);
+ 	if (ret) {
+ 		ath11k_warn(ar->ab,
+ 			    "failed to submit WMI_MGMT_TX_SEND_CMDID cmd\n");
+@@ -7744,6 +7761,33 @@
+ 	rcu_read_unlock();
+ }
+ 
++/* Off-channel unicast data shares the management TX descriptor pool but
++ * completes on its own WMI event (desc_id, status, pdev_id; no ACK RSSI). */
++static void ath11k_offchan_data_tx_compl_event(struct ath11k_base *ab,
++					       struct sk_buff *skb)
++{
++	const void **tb = ath11k_wmi_tlv_parse_alloc(ab, skb, GFP_ATOMIC);
++	const __le32 *event;
++	struct wmi_mgmt_tx_compl_event comp = {};
++
++	if (IS_ERR(tb))
++		return;
++	event = tb[WMI_TAG_OFFCHAN_DATA_TX_COMPL_EVENT];
++	if (event) {
++		struct ath11k *ar;
++
++		comp.desc_id = le32_to_cpu(event[0]);
++		comp.status = le32_to_cpu(event[1]);
++		comp.pdev_id = le32_to_cpu(event[2]);
++		rcu_read_lock();
++		ar = ath11k_mac_get_ar_by_pdev_id(ab, comp.pdev_id);
++		if (ar)
++			wmi_process_mgmt_tx_comp(ar, &comp);
++		rcu_read_unlock();
++	}
++	kfree(tb);
++}
++
+ static struct ath11k *ath11k_get_ar_on_scan_state(struct ath11k_base *ab,
+ 						  u32 vdev_id,
+ 						  enum ath11k_scan_state state)
+@@ -8942,6 +8986,9 @@
+ 	case WMI_MGMT_TX_COMPLETION_EVENTID:
+ 		ath11k_mgmt_tx_compl_event(ab, skb);
+ 		break;
++	case WMI_OFFCHAN_DATA_TX_COMPLETION_EVENTID:
++		ath11k_offchan_data_tx_compl_event(ab, skb);
++		break;
+ 	case WMI_SCAN_EVENTID:
+ 		ath11k_scan_event(ab, skb);
+ 		break;

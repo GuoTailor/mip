@@ -263,9 +263,13 @@ struct kernel_live {
 	uint64_t magic4;                /* "XNULIVE4": the kernel is new enough to have what follows */
 	uint64_t screen_seq;            /* odd while the kernel changes SCREEN and SCREEN_GEOMETRY */
 	uint64_t screen_geometry;       /* width | height << 16 | bytes per row << 32 of the frame at SCREEN; 0: SCREEN's own */
+	uint64_t magic5;                /* "XNULIVE5": the command mailbox follows */
+	volatile uint64_t cmd_seq;      /* ours to write, after cmd: a new command is in cmd */
+	volatile char cmd[120];         /* ours to write: "oem sh TEXT" from the host, NUL-terminated */
 };
 #define KERNEL_LIVE_MAGIC3      0x334556494c554e58ULL
 #define KERNEL_LIVE_MAGIC4      0x344556494c554e58ULL
+#define KERNEL_LIVE_MAGIC5      0x354556494c554e58ULL
 
 /* the geometry of the frame "oem screenshot" staged last, which "getvar screen" gives from then on (0: none staged) */
 static uint64_t shot_width, shot_height, shot_stride;

@@ -35,6 +35,7 @@
 #include "kernel.h"
 #include "cache.h"
 #include "board.h"
+#include "wifi_pcie.h"
 
 #define say hakios_wifi_say
 
@@ -142,6 +143,49 @@ lx_os_map_registers(unsigned long long physical, unsigned long size)
 	}
 	mapped = ml_io_map_unmappable(page, round_page(physical + size) - page, VM_WIMG_IO);
 	return mapped == 0 ? NULL : (void *)(mapped + (physical - page));
+}
+
+int
+lx_os_pci_bar(unsigned long long *physical, unsigned long *size)
+{
+	uint64_t base = 0, length = 0;
+
+	if (!hakios_wifi_pcie_window(&base, &length)) {
+		return EIO;
+	}
+	*physical = base;
+	*size = (unsigned long)length;
+	return 0;
+}
+
+int
+lx_os_pci_cfg_read(unsigned offset, unsigned width, unsigned *value)
+{
+	uint32_t v = 0;
+
+	if (!hakios_wifi_pcie_cfg_read(offset, width, &v)) {
+		return EIO;
+	}
+	*value = v;
+	return 0;
+}
+
+int
+lx_os_pci_cfg_write(unsigned offset, unsigned width, unsigned value)
+{
+	return hakios_wifi_pcie_cfg_write(offset, width, value) ? 0 : EIO;
+}
+
+unsigned
+lx_os_pci_msi_cap(void)
+{
+	return hakios_wifi_pcie_msi_cap();
+}
+
+unsigned
+lx_os_pci_pcie_cap(void)
+{
+	return hakios_wifi_pcie_cap();
 }
 
 /* ---- saying things ----------------------------------------------------------------------------------- */
@@ -410,8 +454,9 @@ hakios_lx_net_early(void)
 {
 	uint8_t address[6];
 
+	/* (a radio whose driver wants a pool in one piece has it reserved whether or not an address was given) */
+	lx_reserve_radio_pool();
 	if (hakios_wifi_radio_address(address)) {
-        lx_reserve_radio_pool();
 		lx_os_net_attach(address);
 	}
 }
@@ -572,6 +617,27 @@ lx_os_irq_disable(unsigned vector)
 }
 
 void
+lx_os_irq_detach(unsigned vector)
+{
+	bool was;
+
+	if (vector >= LX_VECTORS) {
+		return;
+	}
+	lck_mtx_lock(&lx_irq_lock);
+	was = lx_vector[vector].attached;
+	lx_vector[vector].attached = false;
+	while ((lx_irq_running & 1u << vector) != 0 && current_thread() != lx_irq_thread) {
+		lck_mtx_sleep(&lx_irq_lock, LCK_SLEEP_DEFAULT, (event_t)&lx_irq_running, THREAD_UNINT);
+	}
+	lck_mtx_unlock(&lx_irq_lock);
+	if (was) {
+		gic_v3_spi_mask(lx_irq_first + vector);
+		gic_v3_spi_detach(lx_irq_first + vector);
+	}
+}
+
+void
 lx_os_irq_detach_all(void)
 {
 	bool was[LX_VECTORS];
@@ -662,4 +728,30 @@ int
 hakios_lx_prepare(void)
 {
 	return lx_prepare();
+}
+
+/* The QRTR-over-MHI transport: exported by the object when its MHI/QRTR layer is built. */
+__attribute__((weak)) void *
+lx_qrtr_open(__unused void (*receive)(void *, uint32_t, uint32_t, const void *, unsigned long),
+    __unused void (*server)(void *, int, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t), __unused void *context)
+{
+	return NULL;
+}
+
+__attribute__((weak)) int
+lx_qrtr_send(__unused void *port, __unused uint32_t node, __unused uint32_t to, __unused const void *data,
+    __unused unsigned long length)
+{
+	return ENXIO;
+}
+
+__attribute__((weak)) int
+lx_qrtr_lookup(__unused void *port, __unused uint32_t service, __unused uint32_t version, __unused uint32_t instance)
+{
+	return ENXIO;
+}
+
+__attribute__((weak)) void
+lx_qrtr_close(__unused void *port)
+{
 }

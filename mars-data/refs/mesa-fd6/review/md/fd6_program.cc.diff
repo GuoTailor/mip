@@ -1,0 +1,290 @@
+--- /tmp/mesa-orig/mesa-26.2.5/src/gallium/drivers/freedreno/a6xx/fd6_program.cc	2026-10-14 23:12:24
++++ mesa-26.2.5/src/gallium/drivers/freedreno/a6xx/fd6_program.cc	2026-12-20 01:21:11
+@@ -45,6 +45,9 @@
+ static void
+ emit_shader_regs(struct fd_screen *screen, fd_cs &cs, const struct ir3_shader_variant *so)
+ {
++   if (!so->bo)
++      return;
++
+    fd_crb crb(cs, 14);
+ 
+    mesa_shader_stage type = so->type;
+@@ -89,16 +92,28 @@
+    ir3_get_private_mem(screen, so);
+ 
+    auto pvtmem = &screen->pvtmem[so->pvtmem_per_wave];
+-   uint32_t per_sp_size = pvtmem->per_sp_size;
+-   struct fd_bo *pvtmem_bo = NULL;
++   struct fd_bo *pvtmem_bo = (so->pvtmem_size > 0) ? pvtmem->bo : NULL;
++   uint32_t per_fiber_size = pvtmem_bo ? pvtmem->per_fiber_size : 0;
++   uint32_t per_sp_size = pvtmem_bo ? pvtmem->per_sp_size : 0;
+ 
+-   if (so->pvtmem_size > 0) { /* SP_xS_PVT_MEM_ADDR */
+-      pvtmem_bo = pvtmem->bo;
++   if (pvtmem_bo)
+       crb.attach_bo(pvtmem_bo);
+-   }
+ 
+    crb.attach_bo(so->bo);
+ 
++/* Emit private-memory registers only when the shader actually uses scratch/spilling; skipping
++ * zero writes keeps in-flight draws on an earlier shader from racing with SP_*_PVT_MEM_BASE = 0. */
++#define EMIT_PVT_MEM(STAGE) \
++   if (pvtmem_bo) { \
++      crb.add(A6XX_SP_##STAGE##_PVT_MEM_PARAM(.memsizeperitem = per_fiber_size)); \
++      crb.add(A6XX_SP_##STAGE##_PVT_MEM_BASE(pvtmem_bo)); \
++      crb.add(A6XX_SP_##STAGE##_PVT_MEM_SIZE( \
++         .totalpvtmemsize = per_sp_size, \
++         .perwavememlayout = so->pvtmem_per_wave, \
++      )); \
++      crb.add(A6XX_SP_##STAGE##_PVT_MEM_STACK_OFFSET(.offset = per_sp_size)); \
++   }
++
+    switch (type) {
+    case MESA_SHADER_VERTEX:
+       crb.add(A6XX_SP_VS_CNTL_0(
+@@ -111,15 +126,7 @@
+       crb.add(A6XX_SP_VS_INSTR_SIZE(so->instrlen));
+       crb.add(A6XX_SP_VS_PROGRAM_COUNTER_OFFSET());
+       crb.add(A6XX_SP_VS_BASE(so->bo));
+-      crb.add(A6XX_SP_VS_PVT_MEM_PARAM(
+-         .memsizeperitem = pvtmem->per_fiber_size,
+-      ));
+-      crb.add(A6XX_SP_VS_PVT_MEM_BASE(pvtmem_bo));
+-      crb.add(A6XX_SP_VS_PVT_MEM_SIZE(
+-         .totalpvtmemsize = per_sp_size,
+-         .perwavememlayout = so->pvtmem_per_wave,
+-      ));
+-      crb.add(A6XX_SP_VS_PVT_MEM_STACK_OFFSET(.offset = per_sp_size));
++      EMIT_PVT_MEM(VS)
+       if (CHIP >= A7XX)
+          crb.add(SP_VS_VGS_CNTL(CHIP));
+       break;
+@@ -133,15 +140,7 @@
+       crb.add(A6XX_SP_HS_INSTR_SIZE(so->instrlen));
+       crb.add(A6XX_SP_HS_PROGRAM_COUNTER_OFFSET());
+       crb.add(A6XX_SP_HS_BASE(so->bo));
+-      crb.add(A6XX_SP_HS_PVT_MEM_PARAM(
+-         .memsizeperitem = pvtmem->per_fiber_size,
+-      ));
+-      crb.add(A6XX_SP_HS_PVT_MEM_BASE(pvtmem_bo));
+-      crb.add(A6XX_SP_HS_PVT_MEM_SIZE(
+-         .totalpvtmemsize = per_sp_size,
+-         .perwavememlayout = so->pvtmem_per_wave,
+-      ));
+-      crb.add(A6XX_SP_HS_PVT_MEM_STACK_OFFSET(.offset = per_sp_size));
++      EMIT_PVT_MEM(HS)
+       if (CHIP >= A7XX)
+          crb.add(SP_HS_VGS_CNTL(CHIP));
+       break;
+@@ -155,15 +154,7 @@
+       crb.add(A6XX_SP_DS_INSTR_SIZE(so->instrlen));
+       crb.add(A6XX_SP_DS_PROGRAM_COUNTER_OFFSET());
+       crb.add(A6XX_SP_DS_BASE(so->bo));
+-      crb.add(A6XX_SP_DS_PVT_MEM_PARAM(
+-         .memsizeperitem = pvtmem->per_fiber_size,
+-      ));
+-      crb.add(A6XX_SP_DS_PVT_MEM_BASE(pvtmem_bo));
+-      crb.add(A6XX_SP_DS_PVT_MEM_SIZE(
+-         .totalpvtmemsize = per_sp_size,
+-         .perwavememlayout = so->pvtmem_per_wave,
+-      ));
+-      crb.add(A6XX_SP_DS_PVT_MEM_STACK_OFFSET(.offset = per_sp_size));
++      EMIT_PVT_MEM(DS)
+       if (CHIP >= A7XX)
+          crb.add(SP_DS_VGS_CNTL(CHIP));
+       break;
+@@ -177,15 +168,7 @@
+       crb.add(A6XX_SP_GS_INSTR_SIZE(so->instrlen));
+       crb.add(A6XX_SP_GS_PROGRAM_COUNTER_OFFSET());
+       crb.add(A6XX_SP_GS_BASE(so->bo));
+-      crb.add(A6XX_SP_GS_PVT_MEM_PARAM(
+-         .memsizeperitem = pvtmem->per_fiber_size,
+-      ));
+-      crb.add(A6XX_SP_GS_PVT_MEM_BASE(pvtmem_bo));
+-      crb.add(A6XX_SP_GS_PVT_MEM_SIZE(
+-         .totalpvtmemsize = per_sp_size,
+-         .perwavememlayout = so->pvtmem_per_wave,
+-      ));
+-      crb.add(A6XX_SP_GS_PVT_MEM_STACK_OFFSET(.offset = per_sp_size));
++      EMIT_PVT_MEM(GS)
+       if (CHIP >= A7XX)
+          crb.add(SP_GS_VGS_CNTL(CHIP));
+       break;
+@@ -211,15 +194,7 @@
+       crb.add(A6XX_SP_PS_INSTR_SIZE(so->instrlen));
+       crb.add(A6XX_SP_PS_PROGRAM_COUNTER_OFFSET());
+       crb.add(A6XX_SP_PS_BASE(so->bo));
+-      crb.add(A6XX_SP_PS_PVT_MEM_PARAM(
+-         .memsizeperitem = pvtmem->per_fiber_size,
+-      ));
+-      crb.add(A6XX_SP_PS_PVT_MEM_BASE(pvtmem_bo));
+-      crb.add(A6XX_SP_PS_PVT_MEM_SIZE(
+-         .totalpvtmemsize = per_sp_size,
+-         .perwavememlayout = so->pvtmem_per_wave,
+-      ));
+-      crb.add(A6XX_SP_PS_PVT_MEM_STACK_OFFSET(.offset = per_sp_size));
++      EMIT_PVT_MEM(PS)
+       if (CHIP >= A7XX)
+          crb.add(SP_PS_VGS_CNTL(CHIP));
+       break;
+@@ -237,21 +212,14 @@
+       crb.add(A6XX_SP_CS_INSTR_SIZE(so->instrlen));
+       crb.add(A6XX_SP_CS_PROGRAM_COUNTER_OFFSET());
+       crb.add(A6XX_SP_CS_BASE(so->bo));
+-      crb.add(A6XX_SP_CS_PVT_MEM_PARAM(
+-         .memsizeperitem = pvtmem->per_fiber_size,
+-      ));
+-      crb.add(A6XX_SP_CS_PVT_MEM_BASE(pvtmem_bo));
+-      crb.add(A6XX_SP_CS_PVT_MEM_SIZE(
+-         .totalpvtmemsize = per_sp_size,
+-         .perwavememlayout = so->pvtmem_per_wave,
+-      ));
+-      crb.add(A6XX_SP_CS_PVT_MEM_STACK_OFFSET(.offset = per_sp_size));
++      EMIT_PVT_MEM(CS)
+       if (CHIP >= A7XX)
+          crb.add(SP_CS_VGS_CNTL(CHIP));
+       break;
+    default:
+       UNREACHABLE("bad shader stage");
+    }
++#undef EMIT_PVT_MEM
+ 
+    fd_screen_unlock(screen);
+ }
+@@ -260,8 +228,8 @@
+ void
+ fd6_emit_shader(struct fd_screen *screen, fd_cs &cs, const struct ir3_shader_variant *so)
+ {
+-   if (!so) {
+-      /* shader stage disabled */
++   if (!so || !so->bo) {
++      /* shader stage disabled or BO allocation failed */
+       return;
+    }
+ 
+@@ -1107,14 +1075,27 @@
+       ));
+    }
+ 
+-   if (CHIP >= A7XX) {
+-      for (int i = 0; i < fs->num_sampler_prefetch; i++) {
+-         const struct ir3_sampler_prefetch *prefetch = &fs->sampler_prefetch[i];
+-         crb.add(A6XX_SP_PS_INITIAL_TEX_INDEX_CMD(i,
+-            .samp_id = prefetch->samp_id,
+-            .tex_id = prefetch->tex_id,
+-         ));
++   /* Darwin on annibale: a bindless prefetch names its set base in the load
++    * command (SP_PS_INITIAL_TEX_LOAD_CMD) and its descriptor slot in
++    * SP_PS_INITIAL_TEX_INDEX_CMD.  Gallium only wrote the index command for
++    * A7XX+, and put the base there when it did, so on A6XX bindless prefetches
++    * read slot 0 of set 0 (zero for QuartzCore's glass_background_no_bleed_lph,
++    * whose sdf is slot 4) instead of the real texture.
++    */
++   for (int i = 0; i < fs->num_sampler_prefetch; i++) {
++      const struct ir3_sampler_prefetch *prefetch = &fs->sampler_prefetch[i];
++      uint16_t samp_id = prefetch->samp_id;
++      uint16_t tex_id = prefetch->tex_id;
++
++      if (prefetch->bindless) {
++         samp_id = prefetch->samp_bindless_id;
++         tex_id = prefetch->tex_bindless_id;
+       }
++
++      crb.add(A6XX_SP_PS_INITIAL_TEX_INDEX_CMD(i,
++         .samp_id = samp_id,
++         .tex_id = tex_id,
++      ));
+    }
+ 
+    crb.add(SP_LB_PARAM_LIMIT(CHIP, b->ctx->screen->info->props.prim_alloc_threshold));
+@@ -1314,6 +1295,10 @@
+    emit_linkmap<CHIP>(cs, b);
+ 
+    fd_crb crb(cs, 100);
++   if (b->binning_pass) {
++      crb.add(SP_PS_CONST_CONFIG(CHIP));
++      crb.add(A6XX_SP_PS_CONFIG());
++   }
+ 
+    crb.add(PC_STEREO_RENDERING_CNTL(CHIP));
+ 
+@@ -1404,7 +1389,8 @@
+ 
+    if (!unlikely(emit->rasterflat || emit->sprite_coord_enable)) {
+       /* fastpath: */
+-      return fd_ringbuffer_ref(state->interp_stateobj);
++      return fd_ringbuffer_ref_site(state->interp_stateobj,
++                                    FD_RING_SITE_OBJ_FASTPATH_REF);
+    } else {
+       fd_crb crb(emit->ctx->batch->submit, 16);
+ 
+@@ -1538,6 +1524,19 @@
+    return size * 4;
+ }
+ 
++static void
++fd6_program_destroy(void *data, struct ir3_program_state *state)
++{
++   struct fd6_program_state *so = fd6_program_state(state);
++   fd_ringbuffer_del_site(so->stateobj, FD_RING_SITE_OBJ_CSO_DEL);
++   fd_ringbuffer_del_site(so->binning_stateobj, FD_RING_SITE_OBJ_CSO_DEL);
++   fd_ringbuffer_del_site(so->config_stateobj, FD_RING_SITE_OBJ_CSO_DEL);
++   fd_ringbuffer_del_site(so->interp_stateobj, FD_RING_SITE_OBJ_CSO_DEL);
++   if (so->streamout_stateobj)
++      fd_ringbuffer_del_site(so->streamout_stateobj, FD_RING_SITE_OBJ_CSO_DEL);
++   free(so);
++}
++
+ template <chip CHIP>
+ static struct ir3_program_state *
+ fd6_program_create(void *data, const struct ir3_shader_variant *bs,
+@@ -1568,8 +1567,8 @@
+    unsigned stateobj_size = xs_size(vs) + xs_size(hs) +
+       xs_size(ds) + xs_size(gs) + xs_size(fs);
+ 
+-   state->binning_stateobj = fd_ringbuffer_new_object(ctx->pipe, stateobj_size);
+-   state->stateobj = fd_ringbuffer_new_object(ctx->pipe, stateobj_size);
++   state->binning_stateobj = fd_ringbuffer_or_sink(fd_ringbuffer_new_object(ctx->pipe, stateobj_size));
++   state->stateobj = fd_ringbuffer_or_sink(fd_ringbuffer_new_object(ctx->pipe, stateobj_size));
+ 
+    if (hs) {
+       /* Allocate the fixed-size tess factor BO globally on the screen.  This
+@@ -1685,6 +1684,16 @@
+       state->mrt_components |= 0xf << 4;
+    }
+ 
++   if (fd_ringbuffer_is_sink(state->stateobj) ||
++       fd_ringbuffer_is_sink(state->binning_stateobj) ||
++       fd_ringbuffer_is_sink(state->config_stateobj) ||
++       fd_ringbuffer_is_sink(state->interp_stateobj) ||
++       (state->streamout_stateobj &&
++        fd_ringbuffer_is_sink(state->streamout_stateobj))) {
++      fd6_program_destroy(data, &state->base);
++      return NULL;
++   }
++
+    state->lrz_mask.val = ~0;
+ 
+    if (fs->has_kill) {
+@@ -1709,19 +1718,6 @@
+    return &state->base;
+ }
+ 
+-static void
+-fd6_program_destroy(void *data, struct ir3_program_state *state)
+-{
+-   struct fd6_program_state *so = fd6_program_state(state);
+-   fd_ringbuffer_del(so->stateobj);
+-   fd_ringbuffer_del(so->binning_stateobj);
+-   fd_ringbuffer_del(so->config_stateobj);
+-   fd_ringbuffer_del(so->interp_stateobj);
+-   if (so->streamout_stateobj)
+-      fd_ringbuffer_del(so->streamout_stateobj);
+-   free(so);
+-}
+-
+ template <chip CHIP>
+ static const struct ir3_cache_funcs cache_funcs = {
+    .create_state = fd6_program_create<CHIP>,

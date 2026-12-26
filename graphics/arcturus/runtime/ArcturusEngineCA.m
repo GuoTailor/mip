@@ -101,6 +101,7 @@
 #include <mach-o/dyld.h>
 #include <mach/mach.h>
 #include <mach/mach_time.h>
+#include <mach/vm_map.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -597,6 +598,7 @@ _Static_assert(sizeof(struct MTLTargetDeviceArch) == 24 && __builtin_offsetof(st
 }
 - (instancetype)initWithHakiosDevice:(ArcturusDevice *)device length:(NSUInteger)length;
 - (instancetype)initWithHakiosDevice:(ArcturusDevice *)device length:(NSUInteger)length zero:(BOOL)zero;
+- (instancetype)initWithHakiosDevice:(ArcturusDevice *)device address:(void *)address length:(NSUInteger)length;
 - (void)hakiosSetDeallocator:(void (^)(void *, NSUInteger))deallocator bytes:(void *)bytes length:(NSUInteger)length;
 - (arcturus_engine_buffer *)hakiosBuffer;
 - (void *)contents;
@@ -643,6 +645,9 @@ _Static_assert(sizeof(struct MTLTargetDeviceArch) == 24 && __builtin_offsetof(st
 	NSUInteger _deallocLength;
 	NSUInteger _askedSamples;           /* a multisample texture given fewer samples than asked (hm_target_samples): what it answers */
 	MTLPixelFormat _askedFormat;        /* a Depth16Unorm texture, kept as Depth32Float (hm_depth16): the format it answers */
+	ArcturusBuffer *_bufferOwner;       /* the buffer a -newTextureWithDescriptor:offset:bytesPerRow: view is over, retained: the
+	                                     * view keeps its buffer alive, and with the buffer its deallocator block and what that
+	                                     * block holds, as Metal's -[MTLBuffer newTextureWithDescriptor:...] does */
 }
 - (instancetype)initWithHakiosDevice:(ArcturusDevice *)device texture:(arcturus_engine_texture *)texture
 			  descriptor:(MTLTextureDescriptor *)descriptor usage:(MTLTextureUsage)usage;
@@ -672,11 +677,13 @@ static NSUInteger hm_target_samples(NSUInteger asked);       /* metal_max_sample
 #define HM_CACHE_SEED HM_IMAGE_ROOT "/share/arcturus-engine-cache"     /* the same, baked into the image (read-only) */
 static BOOL hm_gmem_on(void);                         /* metal_gmem=1: tiled rendering where a pass allows it */
 static BOOL hm_binning_on(void);                      /* metal_gmem_binning=1: the hardware's binning in GMEM passes */
+static BOOL hm_tile_wfi(void);                        /* metal_tile_wfi=0: no wait for idle after each GMEM tile's stores */
 static unsigned hm_gmem_off(void);                    /* metal_gmem_off=N: GMEM's refinements off, by bit */
 static unsigned hm_gmem_max_tiles(void);              /* metal_gmem_max_tiles=N: tile cap for single-sample GMEM */
 - (void)hakiosShadowYCbCr:(IOSurfaceRef)surface format:(MTLPixelFormat)format;
 - (void)hakiosRefreshShadow;
 - (void)hakiosSetDeallocator:(void (^)(void *, NSUInteger))deallocator bytes:(void *)bytes length:(NSUInteger)length;
+- (void)hakiosSetBufferOwner:(ArcturusBuffer *)owner;   /* a view over a buffer: keep the buffer (and its deallocator) alive */
 - (unsigned)hakiosStorageKind;   /* metal_fps=timeline: 0 a surface's, else 1 + its storage mode */
 - (BOOL)hakiosMemoryless;         /* asked for with MTLStorageModeMemoryless */
 - (void)hakiosKeepMemoryAs:(const unsigned *)shape;   /* its memory to hm_memoryless_give at dealloc, as a texture of SHAPE */
@@ -3805,19 +3812,24 @@ hm_print_callers(const char *what)
 	return buffer;
 }
 
-/* The GPU's memory is the kernel's allocation and nothing else: an application's own pages cannot be handed to it as
- * they are. So the bytes are copied into GPU memory as the buffer is made, and the deallocator is kept and called when
- * the buffer goes, as Metal promises. What the copy loses is the sharing: a write by the GPU is not seen in the caller's
- * pages, nor a later write by the caller in the GPU's. QuartzCore's one caller (CA::OGL::MetalContext::
- * copy_image_to_texture) wraps a decoded image to blit it into a texture at once, which loses neither; refusing it had
- * left those textures as whatever memory they were given. */
+/* The GPU's memory is the kernel's allocation. A no-copy buffer over the caller's own pages (page-aligned address and
+ * length, as Metal's contract asks): the kernel wires those pages into the GPU's address space (BoardGPU kHakiosHost)
+ * and they are the buffer's memory -- no copy, and each side sees the other's writes (the kernel pushes them out of the
+ * cache before every submission that names the buffer). The deallocator is kept and called when the buffer goes, as
+ * Metal promises. Anything not on page boundaries cannot be wired that way and is copied as before. */
 - (id)newBufferWithBytesNoCopy:(void *)bytes length:(NSUInteger)length options:(MTLResourceOptions)options
 		   deallocator:(void (^)(void *, NSUInteger))deallocator
 {
-	ArcturusBuffer *buffer = [self newBufferWithBytes:bytes length:length options:options];
+	ArcturusBuffer *buffer = nil;
 
-	HM_ONCE("a no-copy buffer was asked for; its bytes are copied into GPU memory, so neither side sees the other's later "
-		"writes\n");
+	if (bytes != NULL && length != 0 && ((uintptr_t)bytes & 4095) == 0 && (length & 4095) == 0) {
+		buffer = [[ArcturusBuffer alloc] initWithHakiosDevice:self address:bytes length:length];
+	}
+	if (buffer == nil) {
+		buffer = [self newBufferWithBytes:bytes length:length options:options];
+		HM_ONCE("a no-copy buffer was asked for with an address or length off the page boundaries; its bytes are copied "
+			"into GPU memory\n");
+	}
 	if (buffer != nil && deallocator != nil) {
 		[buffer hakiosSetDeallocator:deallocator bytes:bytes length:length];
 	}
@@ -3861,11 +3873,62 @@ hm_print_callers(const char *what)
 		NSUInteger offset, row, rows;
 
 		hm_tight_level(width, height, levels, bw, bh, bytesPer, levels, &offset, &row, &rows);
-		if (bytes == NULL || length < offset) {
-			hm_print("refused: a no-copy %s texture of %lux%lu, %lu levels over %lu bytes: its layout takes %lu\n", bw > 1 ? "compressed" : "mipmapped",
-				 (unsigned long)width, (unsigned long)height, (unsigned long)levels, (unsigned long)length, (unsigned long)offset);
-			[texture release];
-			return nil;
+		{
+			/* SwiftUI's RenderBox asks for its compressed textures (ASTC 4x4) with a pointer and a length of 0: the
+			 * pointer lies in a mapped region of the process, and the region's own bounds say how many bytes there
+			 * really are from it. The region is asked (mach_vm_region) rather than the caller believed: the bytes are
+			 * copied out of it here and then, so a region that holds the layout is enough. */
+			NSUInteger copyLength = length;
+
+			if (bytes != NULL && length < offset) {
+				vm_address_t region = (vm_address_t)(uintptr_t)bytes;
+				vm_size_t size = 0;
+				vm_region_basic_info_data_64_t info;
+				mach_msg_type_number_t infoCount = VM_REGION_BASIC_INFO_COUNT_64;
+				mach_port_t object = MACH_PORT_NULL;
+
+				if (vm_region_64(mach_task_self(), &region, &size, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&info, &infoCount,
+						 &object) == KERN_SUCCESS && region <= (vm_address_t)(uintptr_t)bytes &&
+				    region + size >= (vm_address_t)(uintptr_t)bytes + offset) {
+					copyLength = (NSUInteger)(region + size - (vm_address_t)(uintptr_t)bytes);
+				}
+				if (object != MACH_PORT_NULL) {
+					mach_port_deallocate(mach_task_self(), object);
+				}
+			}
+			if (bytes == NULL || copyLength < offset) {
+				char caller[256];
+
+				hm_caller(caller, sizeof(caller));
+				hm_print("refused: a no-copy %s texture of %lux%lu, %lu levels over %lu bytes (bytes %p, format %lu): its layout takes %lu;"
+					 " caller %s\n", bw > 1 ? "compressed" : "mipmapped", (unsigned long)width, (unsigned long)height,
+					 (unsigned long)levels, (unsigned long)length, bytes, (unsigned long)[descriptor pixelFormat], (unsigned long)offset, caller);
+				[texture release];
+				return nil;
+			}
+			if (copyLength != length) {
+				static unsigned told;
+
+				if (told++ < 8) {
+					const uint8_t *p = (const uint8_t *)bytes;
+					unsigned blocks = 0, zeroBlocks = 0, clearBlocks = 0;
+
+					for (NSUInteger at = 0; at + bytesPer <= offset; at += bytesPer, blocks++) {
+						uint64_t a = 0, b = 0;
+						const uint64_t *q = (const uint64_t *)(const void *)(p + at);
+
+						memcpy(&a, q, 8);
+						memcpy(&b, q + 1, 8);
+						if (a == 0 && b == 0) zeroBlocks++;
+						if (a == 0xfffffffffffffdfcULL && b == 0) clearBlocks++;
+					}
+					hm_print("a no-copy %s texture of %lux%lu (format %lu) over %lu bytes: the mapped region holds %lu bytes from the pointer"
+						 " -- taken for its layout of %lu; %u blocks: %u all-zero, %u transparent void-extent, %u other\n",
+						 bw > 1 ? "compressed" : "mipmapped", (unsigned long)width, (unsigned long)height,
+						 (unsigned long)[descriptor pixelFormat], (unsigned long)length, (unsigned long)copyLength, (unsigned long)offset,
+						 blocks, zeroBlocks, clearBlocks, blocks - zeroBlocks - clearBlocks);
+				}
+			}
 		}
 		for (NSUInteger l = 0; l < levels; l++) {
 			hm_tight_level(width, height, levels, bw, bh, bytesPer, l, &offset, &row, &rows);
@@ -4303,7 +4366,11 @@ hm_set_vertex_descriptor(arcturus_engine_program *program, MTLVertexDescriptor *
 						  d != nil ? class_getName(object_getClass(d)) : "nil"];
 	}
 	if ([d vertexFunction] == nil) {
-		return @"the descriptor names no vertex function";
+		return [NSString stringWithFormat:@"the descriptor names no vertex function (label %@, fragment %@, colour0 %lu, depth %lu, rasterization %s, samples %lu)",
+						  [d label], [d fragmentFunction] != nil ? [[d fragmentFunction] name] : @"(none)",
+						  (unsigned long)[[[d colorAttachments] objectAtIndexedSubscript:0] pixelFormat],
+						  (unsigned long)[d depthAttachmentPixelFormat], [d isRasterizationEnabled] ? "on" : "off",
+						  (unsigned long)[d rasterSampleCount]];
 	}
 	if ([[d vertexFunction] functionType] != MTLFunctionTypeVertex) {
 		return [NSString stringWithFormat:@"the vertex function %@ is of type %lu, not a vertex function (1)", [[d vertexFunction] name],
@@ -4475,6 +4542,12 @@ hm_linked_of(MTLRenderPipelineDescriptor *d, NSString *label, arcturus_engine_li
 
 	hm_describe_function([descriptor fragmentFunction]);
 	if (why != nil) {
+		if ([descriptor vertexFunction] == nil) {
+			char caller[256];
+
+			hm_caller(caller, sizeof(caller));
+			hm_print("a pipeline was asked for with no vertex function: caller %s\n", caller);
+		}
 		return [self hakiosRefuse:error what:"a render pipeline" why:why];
 	}
 	if (!arcturus_engine_has_compiler()) {
@@ -5758,6 +5831,23 @@ HM_REFUSES_OUT_LOUD
 	return self;
 }
 
+/* a no-copy buffer over the caller's own pages: the kernel wires them into the GPU (BoardGPU kHakiosHost) */
+- (instancetype)initWithHakiosDevice:(ArcturusDevice *)device address:(void *)address length:(NSUInteger)length
+{
+	self = [super init];
+	if (self == nil) {
+		return nil;
+	}
+	_buffer = arcturus_engine_buffer_new_host([device hakiosDevice], address, length);
+	if (_buffer == NULL) {
+		hm_print("refused: a buffer over the caller's memory at %p of %lu bytes: %s\n", address, (unsigned long)length, arcturus_engine_error());
+		[self release];
+		return nil;
+	}
+	_device = [device retain];
+	return self;
+}
+
 - (void)dealloc
 {
 	if (_buffer != NULL) {
@@ -5855,7 +5945,14 @@ HM_REFUSES_OUT_LOUD
 			 (unsigned long)bytesPerRow, (unsigned long)offset, arcturus_engine_error());
 		return nil;
 	}
-	return [[ArcturusTexture alloc] initWithHakiosDevice:_device texture:texture descriptor:descriptor usage:usage];
+	{
+		/* the view keeps the buffer alive as Metal's buffer-backed texture does: the buffer's deallocator block may hold
+		 * what the view's users only hold weakly (IconRendering's Texture.Buffer, HardwareTexture's weak reference) */
+		ArcturusTexture *view = [[ArcturusTexture alloc] initWithHakiosDevice:_device texture:texture descriptor:descriptor usage:usage];
+
+		[view hakiosSetBufferOwner:self];
+		return view;
+	}
 }
 
 /* the SPI form QuartzCore sends: the image size beside the rows, which a single 2D level does not need */
@@ -5942,6 +6039,7 @@ HM_REFUSES_OUT_LOUD
 		arcturus_engine_texture_free(_turnedSurface);
 	}
 	[_parent release];
+	[_bufferOwner release];
 	if (_deallocator != nil) {
 		_deallocator(_deallocBytes, _deallocLength);
 		Block_release(_deallocator);
@@ -5957,6 +6055,13 @@ HM_REFUSES_OUT_LOUD
 	_deallocator = Block_copy(deallocator);
 	_deallocBytes = bytes;
 	_deallocLength = length;
+}
+
+- (void)hakiosSetBufferOwner:(ArcturusBuffer *)owner
+{
+	[owner retain];
+	[_bufferOwner release];
+	_bufferOwner = owner;
 }
 
 /* --- <MTLResource>: one kind of memory, described as what it is (the buffer says the same) --- */
@@ -7177,6 +7282,7 @@ hm_touch_lat_on(void)
 		arcturus_engine_cb_set_gmem_min_draws(_cb, hm_gmem_draws());
 		arcturus_engine_cb_set_gmem_max_tiles(_cb, hm_gmem_max_tiles());
 		arcturus_engine_cb_set_gmem_binning(_cb, hm_binning_on());
+		arcturus_engine_cb_set_tile_wfi(_cb, hm_tile_wfi());
 		arcturus_engine_cb_set_null_fs_textures(_cb, (hm_gmem_off() & 32) != 0);   /* 32: no texture reads, to time the shaders alone */
 		/*
 		 * The static groups (the core's appendGrouped: a draw's program-and-pass state set as one draw-state group,
@@ -7834,6 +7940,24 @@ hm_binning_on(void)
 	return on != 0 && (hm_gmem_off() & 16) == 0;
 }
 
+/* boot-arg metal_tile_wfi=0: no CP_WAIT_FOR_IDLE after each GMEM tile's stores (turnip's tu6_render_tile has it); on by
+ * default, off only to measure what the wait costs */
+static BOOL
+hm_tile_wfi(void)
+{
+	static int on = -1;
+
+	if (on < 0) {
+		char val[64] = "";
+
+		on = 1;
+		if (hm_boot_arg_value("metal_tile_wfi=", val, sizeof(val))) {
+			on = atoi(val) != 0;
+		}
+	}
+	return on != 0;
+}
+
 /* metal_fps=draws: each draw of a sysmem pass timed alone, by program (only sysmem passes are: without metal_gmem=1) */
 static BOOL
 hm_fps_draws(void)
@@ -8018,22 +8142,28 @@ hm_fps_note(BOOL present, double gpu, double latency, arcturus_engine_cb *cb)
 					passesOn = hm_boot_arg_set("metal_fps=passes");
 				}
 				int n = passesOn ? arcturus_engine_cb_pass_time(cb, 0, NULL, NULL, NULL, NULL, NULL) : 0;
-				double total = 0, us;
+				double total = 0, us, first0 = 0, last1 = 0;
 				unsigned kind, width, height, draws;
 				for (int i = 0; i < n; i++) {
 					arcturus_engine_cb_pass_time(cb, (unsigned)i, &kind, &width, &height, &draws, &us);
 					total += us;
 				}
+				if (n > 0) {
+					arcturus_engine_cb_pass_at(cb, 0, &first0, NULL);
+					arcturus_engine_cb_pass_at(cb, (unsigned)(n - 1), NULL, &last1);
+				}
 				if (n > 0 && total >= 4000 && seen++ % 200 == 0) {
-					hm_print("passes: %d passes, %.2f ms on the GPU\n", n, total / 1e3);
+					hm_print("passes: %d passes, %.2f ms on the GPU, %.2f ms from the first stamp to the last\n", n, total / 1e3, (last1 - first0) / 1e3);
 					for (int i = 0; i < n; i++) {
+						double at0 = 0;
 						arcturus_engine_cb_pass_time(cb, (unsigned)i, &kind, &width, &height, &draws, &us);
+						arcturus_engine_cb_pass_at(cb, (unsigned)i, &at0, NULL);
 						unsigned attached = 0, touched = 0, fetches = 0, barriers = 0;
 						arcturus_engine_cb_pass_attachments(cb, (unsigned)i, &attached, &touched);
 						arcturus_engine_cb_pass_fetches(cb, (unsigned)i, &fetches, &barriers);
-						hm_print("passes:   %2d kind %u %ux%u draws %u (%u fetching, %u barriers) tiles %d attached %#x touched %#x %.3f ms\n", i,
+						hm_print("passes:   %2d kind %u %ux%u draws %u (%u fetching, %u barriers) tiles %d attached %#x touched %#x %.3f ms at %.3f ms\n", i,
 							 kind, width, height, draws, fetches, barriers, arcturus_engine_cb_pass_tiles(cb, (unsigned)i), attached, touched,
-							 us / 1e3);
+							 us / 1e3, (at0 - first0) / 1e3);
 					}
 				}
 			}
@@ -9884,11 +10014,12 @@ hm_rows_texture(ArcturusBlitCommandEncoder *self, arcturus_engine_cb *cb, arctur
 
 - (void)dispatchThreadgroups:(MTLSize)groups threadsPerThreadgroup:(MTLSize)threads
 {
-	[self hakiosDispatch:groups indirect:nil offset:0 threads:threads];
+	[self hakiosDispatch:groups indirect:nil offset:0 threads:threads grid:MTLSizeMake(0, 0, 0)];
 }
 
-/* both dispatches: GROUPS, or (ARGS not nil) the counts three words at OFFSET of ARGS, read by the GPU as it runs */
-- (void)hakiosDispatch:(MTLSize)groups indirect:(id)args offset:(NSUInteger)offset threads:(MTLSize)threads
+/* both dispatches: GROUPS, or (ARGS not nil) the counts three words at OFFSET of ARGS, read by the GPU as it runs; GRID
+ * is dispatchThreads:'s thread count when the groups were rounded up past it (0: whole groups, every thread active) */
+- (void)hakiosDispatch:(MTLSize)groups indirect:(id)args offset:(NSUInteger)offset threads:(MTLSize)threads grid:(MTLSize)grid
 {
 	arcturus_engine_cb *cb = [_commandBuffer hakiosCommandBuffer];
 	arcturus_engine_buffer *buffers[HM_MAX_BUFFERS];
@@ -9896,6 +10027,7 @@ hm_rows_texture(ArcturusBlitCommandEncoder *self, arcturus_engine_cb *cb, arctur
 	arcturus_engine_texture *textures[HM_MAX_TEXTURES];
 	arcturus_engine_sampler *samplers[HM_MAX_SAMPLERS];
 	const unsigned g[3] = { (unsigned)groups.width, (unsigned)groups.height, (unsigned)groups.depth };
+	const unsigned r[3] = { (unsigned)grid.width, (unsigned)grid.height, (unsigned)grid.depth };
 	const unsigned t[3] = { (unsigned)threads.width, (unsigned)threads.height, (unsigned)threads.depth };
 
 	if (_pipeline == nil) {
@@ -9934,7 +10066,7 @@ hm_rows_texture(ArcturusBlitCommandEncoder *self, arcturus_engine_cb *cb, arctur
 	}
 	if (args != nil ? arcturus_engine_cb_dispatch_indirect(cb, [_pipeline hakiosKernel], [(ArcturusBuffer *)args hakiosBuffer], (uint64_t)offset, t,
 							    buffers, offsets, _highest, textures, _highestTexture, samplers, _highestSampler) != 0
-			: arcturus_engine_cb_dispatch2(cb, [_pipeline hakiosKernel], g, t, buffers, offsets, _highest, textures, _highestTexture,
+			: arcturus_engine_cb_dispatch_grid(cb, [_pipeline hakiosKernel], g, r, t, buffers, offsets, _highest, textures, _highestTexture,
 						    samplers, _highestSampler) != 0) {
 		hm_print("refused: a dispatch of %s over %ux%ux%u groups of %ux%ux%u with %u buffer, %u texture and %u sampler slots: %s\n",
 			 arcturus_engine_kernel_name([_pipeline hakiosKernel]), g[0], g[1], g[2], t[0], t[1], t[2], _highest, _highestTexture,
@@ -9943,29 +10075,32 @@ hm_rows_texture(ArcturusBlitCommandEncoder *self, arcturus_engine_cb *cb, arctur
 	}
 }
 
-/* Metal counts threads here and threadgroups above; a grid that does not divide evenly is refused rather than rounded,
- * because rounding would run threads the application did not ask for (arcturus-engine has no partial-group support) */
+/* Metal counts threads here and threadgroups above: the groups are the threads rounded up, and the threads of each
+ * last group past the grid are masked off (arcturus_engine_cb_dispatch_grid; the AIR kernels' guard and threads_per_grid
+ * read the grid) */
 - (void)dispatchThreads:(MTLSize)threads threadsPerThreadgroup:(MTLSize)size
 {
 	MTLSize groups;
 
-	if (size.width == 0 || size.height == 0 || size.depth == 0 || threads.width % size.width != 0 ||
-	    threads.height % size.height != 0 || threads.depth % size.depth != 0) {
-		hm_print("refused: %lux%lux%lu threads do not divide into groups of %lux%lux%lu; the command buffer is failed\n",
-			 (unsigned long)threads.width, (unsigned long)threads.height, (unsigned long)threads.depth,
+	if (size.width == 0 || size.height == 0 || size.depth == 0) {
+		hm_print("refused: a threadgroup of %lux%lux%lu threads has a zero dimension; the command buffer is failed\n",
 			 (unsigned long)size.width, (unsigned long)size.height, (unsigned long)size.depth);
-		arcturus_engine_cb_refuse([_commandBuffer hakiosCommandBuffer], "a thread grid that does not divide into its threadgroups");
+		arcturus_engine_cb_refuse([_commandBuffer hakiosCommandBuffer], "a threadgroup size with a zero dimension");
 		return;
 	}
-	groups = MTLSizeMake(threads.width / size.width, threads.height / size.height, threads.depth / size.depth);
-	[self dispatchThreadgroups:groups threadsPerThreadgroup:size];
+	if (threads.width == 0 || threads.height == 0 || threads.depth == 0) {
+		return;   /* an empty grid runs nothing */
+	}
+	groups = MTLSizeMake((threads.width + size.width - 1) / size.width, (threads.height + size.height - 1) / size.height,
+			     (threads.depth + size.depth - 1) / size.depth);
+	[self hakiosDispatch:groups indirect:nil offset:0 threads:size grid:threads];
 }
 
 /* An indirect dispatch reads its grid out of GPU memory as it runs (CP_EXEC_CS_INDIRECT): an earlier dispatch may
  * write it, so nothing here reads it; the core copies it where the kernel's own grid constants load from */
 - (void)dispatchThreadgroupsWithIndirectBuffer:(id)buffer indirectBufferOffset:(NSUInteger)offset threadsPerThreadgroup:(MTLSize)size
 {
-	[self hakiosDispatch:MTLSizeMake(0, 0, 0) indirect:buffer offset:offset threads:size];
+	[self hakiosDispatch:MTLSizeMake(0, 0, 0) indirect:buffer offset:offset threads:size grid:MTLSizeMake(0, 0, 0)];
 }
 
 /*
@@ -11701,6 +11836,11 @@ hm_trace_draw(const void *which, const char *program, const struct arcturus_engi
 		pass->color0 != NULL ? arcturus_engine_texture_width(pass->color0) : 0, pass->color0 != NULL ? arcturus_engine_texture_height(pass->color0) : 0,
 		pass->color0 != NULL ? arcturus_engine_texture_format(pass->color0) : 0, pass->load_action,
 		pass->color0 != NULL && arcturus_engine_texture_iosurface(pass->color0) != 0 ? " (surface)" : "", blend ? " blend" : ""];
+	if (pass->depth != NULL) {
+		[line appendFormat:@" depth=%ux%u fmt %u x%u L%u S%u ds%u", arcturus_engine_texture_width(pass->depth),
+			arcturus_engine_texture_height(pass->depth), arcturus_engine_texture_format(pass->depth), arcturus_engine_texture_samples(pass->depth),
+			pass->depth_load_action, pass->depth_store_action, pass->depth_state_set ? pass->depth_compare : 99u];
+	}
 	for (unsigned i = 0; i < count; i++) {
 		if (textures[i] == NULL) continue;
 		[line appendFormat:@" t%u=%ux%u fmt %u%s", i, arcturus_engine_texture_width(textures[i]), arcturus_engine_texture_height(textures[i]),

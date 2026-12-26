@@ -92,6 +92,7 @@ beside the code, so the file named in each heading has the full explanation.
 | `fts_trace` | fts_trace=1: the first 40 touches' positions as the controller gives them, in the log. |
 | `touch_flip` | touch_flip=N: bit 0 mirrors the touches left to right, bit 1 top to bottom. |
 | `touchscreen` | Only with touchscreen=1 on a board that lists "touch-ft3658u"; which serial engine, clocks, pins and supplies is the board file's touch { } (the numbers named in comments are the first phone's). |
+| `stfts_trace` | stfts_trace=1: the FTM5 driver logs its first touches and controller-ready events. |
 
 ### `bsd/dev/board/goodix.c`
 

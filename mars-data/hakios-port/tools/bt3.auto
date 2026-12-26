@@ -1,0 +1,9 @@
+wait-log 30 bt-uart: identification complete
+wait 30
+log bt3
+cmd ps
+wait 20
+log bt3b
+cmd ps
+battery 20
+stop

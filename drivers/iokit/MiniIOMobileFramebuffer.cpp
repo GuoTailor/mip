@@ -282,7 +282,10 @@ static TUNABLE(uint32_t, gScanout, "fb_scanout", 1);
 extern "C" void loader_screen_shown(uint64_t phys);
 extern "C" void loader_screen_shown_frame(uint64_t phys, uint32_t width, uint32_t height, uint32_t stride);
 extern "C" void hakios_mmio_watch(const char * name, uint32_t phys);
-extern "C" void hakios_cpufreq_hint(void);   /* board/adreno.c: "THE BUS HUNG" */
+extern "C" void hakios_cpufreq_hint(void);   /* board/cpufreq.c: a touch (the top for GOV_HINT_MS) */
+extern "C" void hakios_cpufreq_frame_hint(void);   /* board/cpufreq.c: a frame shown (GOV_FRAME_PCT for GOV_FRAME_MS) */
+extern "C" bool hakios_panel_set_refresh(uint32_t hz);   /* board/backlight.c: the panel's DSI timing switch */
+#define CTL_INTF_ACTIVE         0xf4
 #define CTL_INTF_FLUSH          0x110
 #define CTL_FLUSH_INTF          (1u << 31)              /* (dpu_hw_ctl.c: INTF_IDX, with CTL_INTF_FLUSH's bit for the interface) */
 class IOMobileFramebuffer;
@@ -563,7 +566,9 @@ public:
 		uint32_t sid, drawn;
 	}               fShown[SHOWN_SLOTS];    /* show(): the GPU submission each surface was last shown after */
 	unsigned        fShownNext;
-	uint32_t        fStatStale, fStatStaleShown; /* swaps of a surface not drawn again since shown; still not after SWAP_NEW_MS */
+	uint32_t        fFrontDrawn;            /* the GPU submission of the main surface on the panel (show()) */
+	uint8_t         fShownSwap[SWAP_SIZE];  /* show(): the layers of the last frame shown, to tell a move from a repeat */
+	uint32_t        fStatStale, fStatStaleShown, fStatStaleDropped; /* swaps of a surface not drawn again since shown; still not after SWAP_NEW_MS; stale picture refused */
 	/* how the display is doing: frames and time spent drawing them here since fStatSince */
 	uint32_t        fStatFrames;
 	uint64_t        fStatSince, fStatDrawing;
@@ -582,18 +587,21 @@ public:
 	size_t          fFlipBytes;
 	unsigned        fFlipCount, fFront, fPending;
 	volatile uint32_t * fPipeRegs;
+	volatile uint32_t * fPipe1Regs;         /* the split panel's second source pipe (VIG1, 0x2000 after VIG0): the right half */
 	volatile uint32_t * fCtlRegs;
 	volatile uint32_t * fIntfRegs;
-	uint32_t        fPipePhys, fCtlPhys, fIntfPhys, fIntfIndex;
+	uint32_t        fPipePhys, fPipe1Phys, fCtlPhys, fIntfPhys, fIntfIndex;
 	IOBufferMemoryDescriptor * fFlipMemory[FLIP_BUFFERS];
 	uint32_t        fFlipBit;
 	uint32_t        fStatFlips, fStatFlipsOver, fStatUnderruns, fFlipChecks, fStatFlushPending;
 	/* scanout (gScanout): the window server's surface on the panel, or flushed and not yet taken (each held, and its
 	 * shownReading up, so that no GPU work draws into it while the controller may fetch it); the pipe as the firmware left it,
-	 * and whether it is set for a scaled surface now (of what size and stride) */
+	 * and whether it is set for a scaled surface now (of what size and stride); a split panel's two halves, each pipe
+	 * fetching half the surface (fSplit) */
 	MiniIOSurface * fFrontSurface;
 	MiniIOSurface * fPendingSurface;
-	uint32_t        fPipeSaved[13];
+	uint32_t        fPipeSaved[13], fPipe1Saved[13];
+	bool            fSplit;
 	bool            fPipeScaled, fScanoutOK;
 	uint32_t        fScaledW, fScaledH, fScaledStride;
 	uint32_t        fStatScanned, fStatFlushLate;
@@ -653,6 +661,7 @@ public:
 	void flipShow(unsigned buffer);
 	void flipShowSurface(MiniIOSurface * s, uint64_t address);
 	void pipeWrite(uint32_t offset, uint32_t value, const char * name);
+	void pipeWriteTo(volatile uint32_t * regs, uint32_t phys, uint32_t offset, uint32_t value, const char * name);
 	void pipeScaled(MiniIOSurface * s);
 	void pipeUnscaled(void);
 	MiniIOSurface * scanoutOf(const uint8_t * swap, MiniIOSurface ** surfaces, uint64_t * address);
@@ -959,6 +968,13 @@ IOMobileFramebuffer::start(IOService * provider)
 	if (fFlipCount != 0) {
 		gFlipping = this;
 	}
+	/*
+	 * The panel's own refresh (boot-arg fb_hz): the command-mode panel is left at 60 Hz after power-on (the interface's
+	 * frame counter counts 60.4 a second, and a flush of a new frame takes its 16.5 ms); it is given the vendor's
+	 * timing-switch command over the DSI controller for the rate refreshHz() gives, so that its readouts -- and the
+	 * window server's vsync, and how long a flush of a new frame takes -- are that rate (board/backlight.c).
+	 */
+	hakios_panel_set_refresh(refreshHz());
 	/* (the frame: rows of 4 bytes a pixel, padded to 64 bytes as IOSurface pads them, and a little to spare) */
 	fScanLead = usToAbs(gScanLeadUs >= 1000 && gScanLeadUs <= 8000 ? gScanLeadUs : 2000);
 	if (gScan) {
@@ -1054,6 +1070,8 @@ IOMobileFramebuffer::flipStart(void)
 
 	fFront = 0;
 	fPending = FLIP_NONE;
+	fPipe1Regs = NULL;
+	fSplit = false;
 	if (!gFlip || board == NULL || board->display.scanout_pipe == 0 || board->display.ctl0 == 0 || board->display.flip_region == 0 ||
 	    vinfo.v_physaddr == 0) {
 		return;
@@ -1077,11 +1095,23 @@ IOMobileFramebuffer::flipStart(void)
 	fPipePhys = board->display.scanout_pipe;
 	fCtlPhys = board->display.ctl0;
 	fIntfPhys = board->display.intf;
-	/* (the interface's number in CTL_INTF_FLUSH: DPU 7's interfaces 0x1000 apart from 0x34000 in the display block) */
-	fIntfIndex = (board->display.intf & 0xfffff) >= 0x34000 ? ((board->display.intf & 0xfffff) - 0x34000) >> 12 : 1;
 	if (fPipeRegs == NULL || fCtlRegs == NULL) {
 		IOLog("MiniIOMobileFramebuffer: flipping: the pipe's or the control path's registers not mapped: off\n");
 		return;
+	}
+	{
+		/*
+		 * The interface the control path drives, as CTL_INTF_ACTIVE has it (a bit each): the hardware knows which
+		 * one, and the address is not always what the old formula assumed (the SM8350's DSI0 hangs on the second
+		 * interface of the table at 0x35000 0x36000 ..., bit 1).
+		 */
+		const uint32_t active = fCtlRegs[CTL_INTF_ACTIVE / 4];
+
+		if (active != 0 && active != ~0u) {
+			fIntfIndex = (uint32_t) __builtin_ctz(active);
+		} else {
+			fIntfIndex = (board->display.intf & 0xfffff) >= 0x34000 ? ((board->display.intf & 0xfffff) - 0x34000) >> 12 : 1;
+		}
 	}
 	{
 		hakios_mmio_watch("the scanout pipe's SRC0_ADDR", fPipePhys + SSPP_SRC0_ADDR);
@@ -1159,6 +1189,87 @@ IOMobileFramebuffer::flipStart(void)
 		IOLog("MiniIOMobileFramebuffer: flipping: the pipe as the firmware left it: size %#x xy %#x stride %u, pixel extension %#x %#x "
 		    "%#x, scaler %#x\n", fPipeSaved[0], fPipeSaved[1], fPipeSaved[2], fPipeSaved[3], fPipeSaved[4], fPipeSaved[5], fPipeSaved[12]);
 	}
+	/*
+	 * A split panel (the SM8350's 1440 wide): a second source pipe (VIG1, 0x2000 after VIG0) fetches the right half --
+	 * the same address and stride, its source x at half the panel, each half 720 wide into its own mixer and DSC slice.
+	 * Firmware leaves both fetching the boot framebuffer; a frame shown by address must move both, or half the panel
+	 * keeps the old one.
+	 */
+	fPipe1Phys = board->display.scanout_pipe + 0x2000;
+	fPipe1Regs = (volatile uint32_t *) mapPhysical(fPipe1Phys, 0x1000, kIOMapInhibitCache);
+	if (fPipe1Regs != NULL) {
+		static const uint32_t at[13] = { SSPP_SRC_SIZE, SSPP_SRC_XY, SSPP_SRC_YSTRIDE0, 0x100, 0x104, 0x108, 0x110, 0x114, 0x118,
+						 0x120, 0x124, 0x128, QSEED_OP_MODE };
+		unsigned i;
+
+		for (i = 0; i < 13; i++) {
+			hakios_mmio_watch("the second pipe (saved)", fPipe1Phys + at[i]);
+			fPipe1Saved[i] = fPipe1Regs[at[i] / 4];
+			hakios_mmio_watch(NULL, 0);
+		}
+		fSplit = (fPipeSaved[0] & 0xffff) != 0 && (fPipeSaved[0] & 0xffff) * 2 == fPanelWidth &&
+		    (fPipe1Saved[0] & 0xffff) * 2 == fPanelWidth && (fPipe1Saved[1] & 0xffff) == fPanelWidth / 2;
+		IOLog("MiniIOMobileFramebuffer: flipping: the second pipe at %#x: size %#x xy %#x stride %u, pixel extension %#x %#x %#x, "
+		    "scaler %#x: %s\n", fPipe1Phys, fPipe1Saved[0], fPipe1Saved[1], fPipe1Saved[2], fPipe1Saved[3], fPipe1Saved[4],
+		    fPipe1Saved[5], fPipe1Saved[12], fSplit ? "a split panel, both halves driven" : "not a split panel, not used");
+		if (!fSplit) {
+			fPipe1Regs = NULL;
+		}
+	}
+	{
+		uint32_t dump = 0;
+
+		if (PE_parse_boot_argn("fb_dump", &dump, sizeof(dump)) && dump) {
+			/* (boot-arg fb_dump=1: the whole pipeline as the firmware left it -- the split panel's second pipe and
+			 * mixer, the control path's layers, the interface's timing) */
+			volatile uint32_t * vig1 = (volatile uint32_t *) mapPhysical(board->display.scanout_pipe + 0x2000, 0x1000, kIOMapInhibitCache);
+			volatile uint32_t * lm0 = (volatile uint32_t *) mapPhysical(board->display.scanout_pipe + 0x40000, 0x1000, kIOMapInhibitCache);
+			volatile uint32_t * lm1 = (volatile uint32_t *) mapPhysical(board->display.scanout_pipe + 0x41000, 0x1000, kIOMapInhibitCache);
+			volatile uint32_t * ctl1 = (volatile uint32_t *) mapPhysical(board->display.ctl0 + 0x1000, 0x1000, kIOMapInhibitCache);
+
+			hakios_mmio_watch("fb_dump: ctl0", fCtlPhys);
+			IOLog("MiniIOMobileFramebuffer: fb_dump: ctl0 layer %#x %#x %#x top %#x flush %#x ext %#x %#x %#x intf %#x fetch %#x dsc %#x "
+			    "merge3d %#x\n", fCtlRegs[0x00 / 4], fCtlRegs[0x04 / 4], fCtlRegs[0x08 / 4], fCtlRegs[0x14 / 4], fCtlRegs[0x18 / 4],
+			    fCtlRegs[0x40 / 4], fCtlRegs[0x70 / 4], fCtlRegs[0xa0 / 4], fCtlRegs[0xf4 / 4], fCtlRegs[0xfc / 4],
+			    fCtlRegs[0xe8 / 4], fCtlRegs[0xe4 / 4]);
+			IOLog("MiniIOMobileFramebuffer: fb_dump: vig0 size %#x xy %#x addr %#x stride %u fmt %#x multirect %#x qseed_op %#x\n",
+			    fPipeRegs[0x00 / 4], fPipeRegs[0x08 / 4], fPipeRegs[0x14 / 4], fPipeRegs[0x24 / 4], fPipeRegs[0x30 / 4],
+			    fPipeRegs[0x170 / 4], fPipeRegs[(QSEED + 0x04) / 4]);
+			if (vig1 != NULL) {
+				hakios_mmio_watch("fb_dump: vig1", board->display.scanout_pipe + 0x2000);
+				IOLog("MiniIOMobileFramebuffer: fb_dump: vig1 size %#x xy %#x addr %#x stride %u fmt %#x multirect %#x qseed_op %#x\n",
+				    vig1[0x00 / 4], vig1[0x08 / 4], vig1[0x14 / 4], vig1[0x24 / 4], vig1[0x30 / 4], vig1[0x170 / 4],
+				    vig1[(QSEED + 0x04) / 4]);
+			}
+			if (lm0 != NULL) {
+				hakios_mmio_watch("fb_dump: lm0", board->display.scanout_pipe + 0x40000);
+				IOLog("MiniIOMobileFramebuffer: fb_dump: lm0 op %#x out %#x border %#x stage %#x %#x %#x / %#x %#x %#x\n", lm0[0], lm0[1],
+				    lm0[2], lm0[0x20 / 4], lm0[0x24 / 4], lm0[0x28 / 4], lm0[0x38 / 4], lm0[0x3c / 4], lm0[0x40 / 4]);
+			}
+			if (lm1 != NULL) {
+				hakios_mmio_watch("fb_dump: lm1", board->display.scanout_pipe + 0x41000);
+				IOLog("MiniIOMobileFramebuffer: fb_dump: lm1 op %#x out %#x border %#x stage %#x %#x %#x / %#x %#x %#x\n", lm1[0], lm1[1],
+				    lm1[2], lm1[0x20 / 4], lm1[0x24 / 4], lm1[0x28 / 4], lm1[0x38 / 4], lm1[0x3c / 4], lm1[0x40 / 4]);
+			}
+			if (ctl1 != NULL) {
+				hakios_mmio_watch("fb_dump: ctl1", fCtlPhys + 0x1000);
+				IOLog("MiniIOMobileFramebuffer: fb_dump: ctl1 layer %#x %#x %#x top %#x flush %#x intf %#x fetch %#x dsc %#x merge3d %#x\n",
+				    ctl1[0x00 / 4], ctl1[0x04 / 4], ctl1[0x08 / 4], ctl1[0x14 / 4], ctl1[0x18 / 4], ctl1[0xf4 / 4], ctl1[0xfc / 4],
+				    ctl1[0xe8 / 4], ctl1[0xe4 / 4]);
+			}
+			if (fIntfRegs != NULL) {
+				hakios_mmio_watch("fb_dump: intf", fIntfPhys);
+				IOLog("MiniIOMobileFramebuffer: fb_dump: intf en %#x hsync %#x vsync %#x vstart %#x vend %#x hctl %#x line_en %#x frame %u line %u\n",
+				    fIntfRegs[0x000 / 4], fIntfRegs[0x008 / 4], fIntfRegs[0x00c / 4], fIntfRegs[0x01c / 4], fIntfRegs[0x024 / 4],
+				    fIntfRegs[0x03c / 4], fIntfRegs[0x0a8 / 4], fIntfRegs[0x0ac / 4], fIntfRegs[0x0b0 / 4]);
+			}
+			hakios_mmio_watch(NULL, 0);
+			(void) vig1;
+			(void) lm0;
+			(void) lm1;
+			(void) ctl1;
+		}
+	}
 	fScanoutOK = scanSlots != 0;
 	IOLog("MiniIOMobileFramebuffer: flipping: %u frames of %zu KB at %#llx %#llx %#llx, shown through the pipe at %#x (its flush bit "
 	    "%u in the control path at %#x)\n", count, frame >> 10, (unsigned long long) fFlipPhys[0], (unsigned long long) fFlipPhys[1],
@@ -1169,13 +1280,19 @@ IOMobileFramebuffer::flipStart(void)
 	}
 }
 
-/* a register of the scanout pipe written, watched for a bus that does not answer (board/adreno.c) */
+/* a register of one of the scanout's pipes written, watched for a bus that does not answer (board/adreno.c) */
+void
+IOMobileFramebuffer::pipeWriteTo(volatile uint32_t * regs, uint32_t phys, uint32_t offset, uint32_t value, const char * name)
+{
+	hakios_mmio_watch(name, phys + offset);
+	regs[offset / 4] = value;
+	hakios_mmio_watch(NULL, 0);
+}
+
 void
 IOMobileFramebuffer::pipeWrite(uint32_t offset, uint32_t value, const char * name)
 {
-	hakios_mmio_watch(name, fPipePhys + offset);
-	fPipeRegs[offset / 4] = value;
-	hakios_mmio_watch(NULL, 0);
+	pipeWriteTo(fPipeRegs, fPipePhys, offset, value, name);
 }
 
 /*
@@ -1189,57 +1306,81 @@ void
 IOMobileFramebuffer::pipeScaled(MiniIOSurface * s)
 {
 	const uint32_t w = s->info.width, h = s->info.height, stride = s->info.bytesPerRow;
-	const uint32_t stepX = (uint32_t) (((uint64_t) 1 << 21) * w / fPanelWidth), stepY = (uint32_t) (((uint64_t) 1 << 21) * h / fPanelHeight);
+	const uint32_t pipes = fSplit ? 2u : 1u;
 	/* enable, Y/RGB filter bilinear (3 << 16), blend (bit 31), not a DX format (bit 14), alpha on (bit 10) filtered bilinear (1 << 29) */
 	const uint32_t op = 1u | 3u << 16 | 1u << 31 | 1u << 14 | 1u << 10 | 1u << 29;
 
 	if (fPipeScaled && w == fScaledW && h == fScaledH && stride == fScaledStride) {
 		return;
 	}
-	for (uint32_t i = 0; i < 4; i++) {
-		pipeWrite(QSEED_PHASE_INIT_Y_H + 4 * i, 0, "qseed phase init");
+	/*
+	 * A split panel: the surface's two halves go through the two pipes and their two mixers (each 720 wide, each its
+	 * own DSC slice), the right pipe's source x half the surface in; each half is scaled to its half of the panel.
+	 */
+	for (uint32_t p = 0; p < pipes; p++) {
+		volatile uint32_t * regs = p == 0 ? fPipeRegs : fPipe1Regs;
+		const uint32_t phys = p == 0 ? fPipePhys : fPipe1Phys;
+		const uint32_t srcX = p == 0 ? 0 : w / 2;
+		const uint32_t srcW = p == 0 ? w / 2 : w - w / 2;
+		const uint32_t dstW = fSplit ? fPanelWidth / 2 : fPanelWidth;
+		const uint32_t stepX = (uint32_t) (((uint64_t) 1 << 21) * srcW / dstW);
+		const uint32_t stepY = (uint32_t) (((uint64_t) 1 << 21) * h / fPanelHeight);
+
+		for (uint32_t i = 0; i < 4; i++) {
+			pipeWriteTo(regs, phys, QSEED_PHASE_INIT_Y_H + 4 * i, 0, "qseed phase init");
+		}
+		pipeWriteTo(regs, phys, QSEED_PHASE_STEP_Y_H, stepX, "qseed phase step y h");
+		pipeWriteTo(regs, phys, QSEED_PHASE_STEP_Y_V, stepY, "qseed phase step y v");
+		pipeWriteTo(regs, phys, QSEED_PHASE_STEP_UV_H, stepX, "qseed phase step uv h");
+		pipeWriteTo(regs, phys, QSEED_PHASE_STEP_UV_V, stepY, "qseed phase step uv v");
+		pipeWriteTo(regs, phys, QSEED_PRELOAD, 4u | 3u << 8 | 4u << 16 | 3u << 24, "qseed preload");
+		pipeWriteTo(regs, phys, QSEED_SRC_SIZE_Y_RGB_A, srcW | h << 16, "qseed source size");
+		pipeWriteTo(regs, phys, QSEED_SRC_SIZE_UV, srcW | h << 16, "qseed source size uv");
+		pipeWriteTo(regs, phys, QSEED_DST_SIZE, dstW | fPanelHeight << 16, "qseed destination size");
+		for (uint32_t c = 0; c < 3; c++) {
+			pipeWriteTo(regs, phys, SSPP_SW_PIX_EXT + 0x10 * c, 0, "pixel extension lr");
+			pipeWriteTo(regs, phys, SSPP_SW_PIX_EXT + 0x10 * c + 4, 0, "pixel extension tb");
+			pipeWriteTo(regs, phys, SSPP_SW_PIX_EXT + 0x10 * c + 8, h << 16 | srcW, "pixel extension request");
+		}
+		pipeWriteTo(regs, phys, SSPP_SRC_SIZE, h << 16 | srcW, "source size");
+		pipeWriteTo(regs, phys, SSPP_SRC_XY, srcX, "source xy");
+		pipeWriteTo(regs, phys, SSPP_SRC_YSTRIDE0, stride, "source stride");
+		pipeWriteTo(regs, phys, QSEED_OP_MODE, op, "qseed op mode");
+		if (p == pipes - 1 && fStatScanned == 0) {
+			const uint32_t stepX0 = pipes == 2 ? (uint32_t) (((uint64_t) 1 << 21) * (w / 2) / (fPanelWidth / 2)) : stepX;
+
+			IOLog("MiniIOMobileFramebuffer: scanout: the window server's %ux%u surfaces (stride %u) stretched to the panel by %u "
+			    "pipe%s, phase steps %#x %#x\n", w, h, stride, pipes, pipes == 1 ? "'s scaler" : "s' scalers", stepX0, stepY);
+		}
 	}
-	pipeWrite(QSEED_PHASE_STEP_Y_H, stepX, "qseed phase step y h");
-	pipeWrite(QSEED_PHASE_STEP_Y_V, stepY, "qseed phase step y v");
-	pipeWrite(QSEED_PHASE_STEP_UV_H, stepX, "qseed phase step uv h");
-	pipeWrite(QSEED_PHASE_STEP_UV_V, stepY, "qseed phase step uv v");
-	pipeWrite(QSEED_PRELOAD, 4u | 3u << 8 | 4u << 16 | 3u << 24, "qseed preload");
-	pipeWrite(QSEED_SRC_SIZE_Y_RGB_A, w | h << 16, "qseed source size");
-	pipeWrite(QSEED_SRC_SIZE_UV, w | h << 16, "qseed source size uv");
-	pipeWrite(QSEED_DST_SIZE, fPanelWidth | fPanelHeight << 16, "qseed destination size");
-	for (uint32_t c = 0; c < 3; c++) {
-		pipeWrite(SSPP_SW_PIX_EXT + 0x10 * c, 0, "pixel extension lr");
-		pipeWrite(SSPP_SW_PIX_EXT + 0x10 * c + 4, 0, "pixel extension tb");
-		pipeWrite(SSPP_SW_PIX_EXT + 0x10 * c + 8, h << 16 | w, "pixel extension request");
-	}
-	pipeWrite(SSPP_SRC_SIZE, h << 16 | w, "source size");
-	pipeWrite(SSPP_SRC_XY, 0, "source xy");
-	pipeWrite(SSPP_SRC_YSTRIDE0, stride, "source stride");
-	pipeWrite(QSEED_OP_MODE, op, "qseed op mode");
 	fPipeScaled = true;
 	fScaledW = w;
 	fScaledH = h;
 	fScaledStride = stride;
-	if (fStatScanned == 0) {
-		IOLog("MiniIOMobileFramebuffer: scanout: the window server's %ux%u surfaces (stride %u) stretched to the panel by the pipe's "
-		    "scaler, phase steps %#x %#x\n", w, h, stride, stepX, stepY);
-	}
 }
 
 /* ...and back as the firmware left it, for a frame of this driver's own buffers: the panel's size, unscaled */
 void
 IOMobileFramebuffer::pipeUnscaled(void)
 {
+	const uint32_t pipes = fSplit ? 2u : 1u;
+
 	if (!fPipeScaled) {
 		return;
 	}
-	pipeWrite(SSPP_SRC_SIZE, fPipeSaved[0], "source size");
-	pipeWrite(SSPP_SRC_XY, fPipeSaved[1], "source xy");
-	pipeWrite(SSPP_SRC_YSTRIDE0, fPipeSaved[2], "source stride");
-	for (uint32_t i = 0; i < 9; i++) {
-		pipeWrite(SSPP_SW_PIX_EXT + 0x10 * (i / 3) + 4 * (i % 3), fPipeSaved[3 + i], "pixel extension");
+	for (uint32_t p = 0; p < pipes; p++) {
+		volatile uint32_t * regs = p == 0 ? fPipeRegs : fPipe1Regs;
+		const uint32_t phys = p == 0 ? fPipePhys : fPipe1Phys;
+		const uint32_t * saved = p == 0 ? fPipeSaved : fPipe1Saved;
+
+		pipeWriteTo(regs, phys, SSPP_SRC_SIZE, saved[0], "source size");
+		pipeWriteTo(regs, phys, SSPP_SRC_XY, saved[1], "source xy");
+		pipeWriteTo(regs, phys, SSPP_SRC_YSTRIDE0, saved[2], "source stride");
+		for (uint32_t i = 0; i < 9; i++) {
+			pipeWriteTo(regs, phys, SSPP_SW_PIX_EXT + 0x10 * (i / 3) + 4 * (i % 3), saved[3 + i], "pixel extension");
+		}
+		pipeWriteTo(regs, phys, QSEED_OP_MODE, saved[12], "qseed op mode");
 	}
-	pipeWrite(QSEED_OP_MODE, fPipeSaved[12], "qseed op mode");
 	fPipeScaled = false;
 }
 
@@ -1339,8 +1480,11 @@ IOMobileFramebuffer::flipSettle(void)
 			    "again\n", fFlipChecks, fFrontSurface != NULL ? "the window server's surface" : "a buffer of this driver's");
 			pipeUnscaled();
 			fPipeRegs[SSPP_SRC0_ADDR / 4] = (uint32_t) fFlipPhys[0];
+			if (fSplit && fPipe1Regs != NULL) {
+				fPipe1Regs[SSPP_SRC0_ADDR / 4] = (uint32_t) fFlipPhys[0];
+			}
 			fCtlRegs[CTL_INTF_FLUSH / 4] = 1u << fIntfIndex;
-			fCtlRegs[CTL_FLUSH / 4] = (1u << fFlipBit) | CTL_FLUSH_INTF;
+			fCtlRegs[CTL_FLUSH / 4] = (1u << fFlipBit) | ((fSplit && fPipe1Regs != NULL ? 1u << (fFlipBit + 1) : 0)) | CTL_FLUSH_INTF;
 			fBase = fFlipVirt[0];
 			fFlipCount = 0;
 			loader_screen_shown(0);
@@ -1364,19 +1508,24 @@ IOMobileFramebuffer::flipBack(void)
 	return 0;
 }
 
-/* the new address into the pipe and its flush: the pipe's bit and the interface's (a video interface takes the flush at
- * its frame start: dpu_encoder_phys_vid flushes its interface with every frame, CTL_INTF_FLUSH first, then CTL_FLUSH) */
+/* the new address into the pipe (or the split panel's two pipes: VIG1's flush bit follows VIG0's) and its flush: the
+ * pipes' bits and the interface's (a video interface takes the flush at its frame start: dpu_encoder_phys_vid flushes
+ * its interface with every frame, CTL_INTF_FLUSH first, then CTL_FLUSH) */
 static inline void
-flushAddress(volatile uint32_t * pipe, volatile uint32_t * ctl, uint32_t pipePhys, uint32_t ctlPhys, uint64_t address, uint32_t bit,
-    uint32_t intf)
+flushAddress(volatile uint32_t * pipe, volatile uint32_t * pipe1, volatile uint32_t * ctl, uint32_t pipePhys, uint32_t pipe1Phys,
+    uint32_t ctlPhys, uint64_t address, uint32_t bit, uint32_t intf)
 {
 	__builtin_arm_dsb(0xf); /* (the frame in memory before the pipe is told to fetch it) */
 	hakios_mmio_watch("the scanout pipe's SRC0_ADDR", pipePhys + SSPP_SRC0_ADDR);
 	pipe[SSPP_SRC0_ADDR / 4] = (uint32_t) address;
+	if (pipe1 != NULL) {
+		hakios_mmio_watch("the second pipe's SRC0_ADDR", pipe1Phys + SSPP_SRC0_ADDR);
+		pipe1[SSPP_SRC0_ADDR / 4] = (uint32_t) address;
+	}
 	hakios_mmio_watch("ctl0 CTL_INTF_FLUSH", ctlPhys + CTL_INTF_FLUSH);
 	ctl[CTL_INTF_FLUSH / 4] = 1u << intf;
 	hakios_mmio_watch("ctl0 CTL_FLUSH", ctlPhys + CTL_FLUSH);
-	ctl[CTL_FLUSH / 4] = (1u << bit) | CTL_FLUSH_INTF;
+	ctl[CTL_FLUSH / 4] = (1u << bit) | (pipe1 != NULL ? 1u << (bit + 1) : 0) | CTL_FLUSH_INTF;
 	__builtin_arm_dsb(0xf);
 	hakios_mmio_watch(NULL, 0);
 }
@@ -1386,7 +1535,8 @@ void
 IOMobileFramebuffer::flipShow(unsigned buffer)
 {
 	pipeUnscaled();
-	flushAddress(fPipeRegs, fCtlRegs, fPipePhys, fCtlPhys, fFlipPhys[buffer], fFlipBit, fIntfIndex);
+	flushAddress(fPipeRegs, fSplit ? fPipe1Regs : NULL, fCtlRegs, fPipePhys, fPipe1Phys, fCtlPhys, fFlipPhys[buffer], fFlipBit,
+	    fIntfIndex);
 	if (!fFlipQuiescing && fFlipLock != NULL) {
 		IOLockLock(fFlipLock);
 	}
@@ -1411,7 +1561,7 @@ IOMobileFramebuffer::flipShowSurface(MiniIOSurface * s, uint64_t address)
 	}
 	OSIncrementAtomic((volatile SInt32 *) &held->shownReading);
 	pipeScaled(held);
-	flushAddress(fPipeRegs, fCtlRegs, fPipePhys, fCtlPhys, address, fFlipBit, fIntfIndex);
+	flushAddress(fPipeRegs, fSplit ? fPipe1Regs : NULL, fCtlRegs, fPipePhys, fPipe1Phys, fCtlPhys, address, fFlipBit, fIntfIndex);
 	if (!fFlipQuiescing && fFlipLock != NULL) {
 		IOLockLock(fFlipLock);
 	}
@@ -1843,7 +1993,7 @@ IOMobileFramebuffer::scanCalibrate(void)
 	bool counting = false;
 
 	if (!hakios_display_scan_start()) {
-		printf("MiniIOMobileFramebuffer: panel scan: no readout counters on this board: frames written at once\n");
+		IOLog("MiniIOMobileFramebuffer: panel scan: no readout counters on this board: frames written at once\n");
 		return;
 	}
 	gPanel.lines = fPanelHeight;
@@ -1866,7 +2016,7 @@ IOMobileFramebuffer::scanCalibrate(void)
 		IODelay(40);
 	}
 	if (start == 0) {
-		printf("MiniIOMobileFramebuffer: panel scan: no readout seen in 100 ms: frames written at once\n");
+		IOLog("MiniIOMobileFramebuffer: panel scan: no readout seen in 100 ms: frames written at once\n");
 		return;
 	}
 	/* the beginning of a later readout, for the period */
@@ -1883,7 +2033,7 @@ IOMobileFramebuffer::scanCalibrate(void)
 			/* (a command-mode panel's readout takes half a refresh or so; a video panel's is the refresh but its blanking) */
 			if (ns < NSEC_PER_SEC / 130 || ns > NSEC_PER_SEC / 45 ||
 			    gPanel.line_ticks * fPanelHeight >= (hakios_display_scan_video() ? period : period * 9 / 10)) {
-				printf("MiniIOMobileFramebuffer: panel scan: implausible (%llu us a refresh, %llu us a readout): "
+				IOLog("MiniIOMobileFramebuffer: panel scan: implausible (%llu us a refresh, %llu us a readout): "
 				    "frames written at once\n", ns / 1000, micros(gPanel.line_ticks * fPanelHeight));
 				return;
 			}
@@ -1891,14 +2041,14 @@ IOMobileFramebuffer::scanCalibrate(void)
 			gPanel.start = gPanel.ref_start = later;
 			gPanel.frame = gPanel.ref_frame = frame;
 			gPanel.ok = true;
-			printf("MiniIOMobileFramebuffer: panel scan: a refresh every %llu us, read out in %llu us (%llu ns a line): "
+			IOLog("MiniIOMobileFramebuffer: panel scan: a refresh every %llu us, read out in %llu us (%llu ns a line): "
 			    "frames go to the panel between its readouts, the window server's refresh is the panel's\n", ns / 1000,
 			    micros(gPanel.line_ticks * fPanelHeight), micros(gPanel.line_ticks * 1000));
 			return;
 		}
 		IODelay(40);
 	}
-	printf("MiniIOMobileFramebuffer: panel scan: no second readout in 100 ms: frames written at once\n");
+	IOLog("MiniIOMobileFramebuffer: panel scan: no second readout in 100 ms: frames written at once\n");
 }
 /*
  * (backend soft) The light has changed: the frame in memory shown again, darkened as it now is, at
@@ -2365,24 +2515,30 @@ IOMobileFramebuffer::presenter(void)
 void
 IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 {
-	hakios_cpufreq_hint();                  /* (a frame: the interface moves -- board/cpufreq.c GOV_HINT_MS) */
+	hakios_cpufreq_frame_hint();            /* (a frame: board/cpufreq.c GOV_FRAME_MS, not the touch floor) */
 	uint32_t set = swapWord(swap, SWAP_LAYERS_SET);
 	uint64_t began = mach_absolute_time(), nanos, ready, shown, composed, drawn;
 	uint32_t layers = 0;
 	MiniIOSurface * recorded = NULL;
-	bool report;
+	bool report, staleOld = false, staleRepeat = false;
+	bool staleLayer[SWAP_LAYERS] = { false };
+	unsigned layerSlot[SWAP_LAYERS], staleLayers = 0, freshNew = 0;
 
 	/*
-	 * A swap can come before the GPU work that draws its surface has reached the kernel (the render server swaps once its
+	 * A swap can come before the GPU work that draws its surfaces has reached the kernel (the render server swaps once its
 	 * command buffer is scheduled, and the runtime or Turnip may hand it over later): the surface's last submission is then the one
 	 * of its frame two or three swaps ago, long done, and that old picture went on the panel -- the flicker of everything that moves
 	 * (still frames are the same picture). A surface whose last submission has not changed since it was last shown is waited for, up
-	 * to SWAP_NEW_MS, to be named by a newer one; then for the GPU, as before.
+	 * to SWAP_NEW_MS, to be named by a newer one; then for the GPU, as before. If the wait ends and any layer this swap gave anew is
+	 * still stale -- or the swap is a repeat of the picture and layout already on the panel, which a late submission may be about to
+	 * draw over -- the swap is dropped instead: showing it would mix an old layer with a new one (Maps under Notification Center),
+	 * or scan out a surface the GPU is starting to draw, and flash the panel back a frame or more.
 	 */
 	for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
 		MiniIOSurface * s = surfaces[layer];
 		unsigned slot;
 
+		layerSlot[layer] = SHOWN_SLOTS;
 		/* (a layer this swap did not give anew is the picture that stands: nothing newer is coming for it) */
 		if (s == NULL || !(fShowFresh & (1u << layer))) {
 			continue;
@@ -2398,17 +2554,85 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 			}
 			fStatStale++;
 			if (s->drawn == fShown[slot].drawn) {
-				fStatStaleShown++;
+				staleLayer[layer] = true;
+				staleLayers++;
+				/* (a layer whose last picture is older than the main surface on the panel: its old frame would show) */
+				if (fFrontDrawn != 0 && (int32_t) (s->drawn - fFrontDrawn) < 0) {
+					staleOld = true;
+				}
+			} else {
+				freshNew++;
+			}
+		} else {
+			freshNew++;
+		}
+		layerSlot[layer] = slot;
+	}
+	if (staleLayers != 0 && !staleOld && freshNew == 0) {
+		bool sameGeometry = true;
+
+		for (unsigned layer = 0; layer < SWAP_LAYERS && sameGeometry; layer++) {
+			if (swapWord(swap, SWAP_SURFACE(layer)) != swapWord(fShownSwap, SWAP_SURFACE(layer)) ||
+			    memcmp(swap + SWAP_SOURCE(layer), fShownSwap + SWAP_SOURCE(layer), 16) != 0 ||
+			    swapWord(swap, SWAP_ENABLED(layer)) != swapWord(fShownSwap, SWAP_ENABLED(layer)) ||
+			    memcmp(swap + SWAP_DEST(layer), fShownSwap + SWAP_DEST(layer), 16) != 0) {
+				sameGeometry = false;
 			}
 		}
+		staleRepeat = sameGeometry;
+	}
+	if (staleOld || (staleLayers != 0 && (freshNew != 0 || staleRepeat))) {
+		static unsigned staleReports;
+
+		if (staleReports < 4 && !staleOld) {
+			staleReports++;
+			IOLog("MiniIOMobileFramebuffer: swap %u: %u stale layers (%u new) with the layout %s; dropped, the frame on the panel stays\n",
+			    swapWord(swap, SWAP_ID), staleLayers, freshNew, staleRepeat ? "unchanged" : "changed");
+		}
+		fStatStaleDropped++;
+		fStatWaiting += mach_absolute_time() - began;
+		/* (nothing of it is read: only its queue slot is given back, as when the GPU did not finish in time) */
+		IOLockLock(fSwapLock);
+		fSwapFirst = (fSwapFirst + 1) % SWAP_QUEUE;
+		fSwapsWaiting--;
+		fStatLost++;
+		fReportLost++;
+		IOLockWakeup(fSwapLock, &fSwapsWaiting, true);
+		IOLockUnlock(fSwapLock);
+		return;
+	}
+	for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
+		MiniIOSurface * s = surfaces[layer];
+		unsigned slot;
+
+		if (s == NULL || !(fShowFresh & (1u << layer))) {
+			continue;
+		}
+		if (staleLayer[layer]) {
+			fStatStaleShown++;
+		}
+		slot = layerSlot[layer];
 		if (slot == SHOWN_SLOTS) {
 			slot = fShownNext++ % SHOWN_SLOTS;
 			fShown[slot].sid = s->sid;
 		}
 		fShown[slot].drawn = s->drawn;
 	}
+	if (surfaces[0] != NULL) {
+		fFrontDrawn = surfaces[0]->drawn;
+	}
 	if (fFlipCount != 0 && fGraphics) {
 		pollFlipSettle();
+	}
+	/*
+	 * Hold every surface this frame will read (composition, direct scanout, recording) against GPU submissions that
+	 * would redraw it: BoardGPU waits while shownReading is up, and MiniIOSurfaceDrawn() reads drawn under the same
+	 * lock, so a submission that slipped in before the hold is waited for and one after it waits for this frame.
+	 */
+	for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
+		if (surfaces[layer] != NULL) {
+			OSIncrementAtomic((volatile SInt32 *) &surfaces[layer]->shownReading);
+		}
 	}
 	for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
 		if (surfaces[layer] != NULL && !MiniIOSurfaceDrawn(surfaces[layer], SWAP_GPU_MS)) {
@@ -2419,6 +2643,11 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 				/* (printf, as the swap lines below: a serial console shows them) */
 				printf("MiniIOMobileFramebuffer: swap %u: the GPU is not done with surface %u after %u ms; dropped, the "
 				    "frame on the panel stays\n", swapWord(swap, SWAP_ID), swapWord(swap, SWAP_SURFACE(layer)), SWAP_GPU_MS);
+			}
+			for (unsigned l = 0; l < SWAP_LAYERS; l++) {
+				if (surfaces[l] != NULL) {
+					OSDecrementAtomic((volatile SInt32 *) &surfaces[l]->shownReading);
+				}
 			}
 			fStatWaiting += mach_absolute_time() - began;
 			/* nothing of it is read: only its queue slot is given back (the presenter drops its surfaces) */
@@ -2740,6 +2969,12 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 	if (recorded != NULL) {
 		record(recorded);
 	}
+	for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
+		if (surfaces[layer] != NULL) {
+			OSDecrementAtomic((volatile SInt32 *) &surfaces[layer]->shownReading);
+		}
+	}
+	memcpy(fShownSwap, swap, SWAP_SIZE);
 	fSwapsShown++;
 	if (gTouchLat) {
 		hakios_tl("tl: v %u ready %llu shown %llu done %llu composed %llu target %llu late %u lead %llu\n",
@@ -2773,8 +3008,8 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 		    fStatFrames * NSEC_PER_SEC / nanos, drawing / fStatFrames / NSEC_PER_USEC,
 		    waiting / fStatFrames / NSEC_PER_USEC, fStatOnBeat, fStatOnBeat ? beat / fStatOnBeat / NSEC_PER_USEC : 0,
 		    fStatHeld, fStatLost, fStatSwapsLate);
-		IOLog("MiniIOMobileFramebuffer: %u swaps came before the GPU work of their surface, %u of them shown without it\n",
-		    fStatStale, fStatStaleShown);
+		IOLog("MiniIOMobileFramebuffer: %u swaps came before the GPU work of their surface, %u of them shown without it, "
+		    "%u stale pictures dropped\n", fStatStale, fStatStaleShown, fStatStaleDropped);
 		if (fFlipCount != 0) {
 			IOLog("MiniIOMobileFramebuffer: flipping: %u frames shown by address, %u of them the window server's surfaces as they are "
 			    "(scanout); %u flushes not taken in 25 ms; %u underruns\n", fStatFlips, fStatScanned, fStatFlushLate, fStatUnderruns);
@@ -2784,7 +3019,7 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 			IOLog("MiniIOMobileFramebuffer: the last swap's surface %u: its last GPU submission %u (0: none ever named it)\n",
 			    surfaces[0]->sid, surfaces[0]->drawn);
 		}
-		fStatSwapsLate = fStatStale = fStatStaleShown = 0;
+		fStatSwapsLate = fStatStale = fStatStaleShown = fStatStaleDropped = 0;
 		/*
 		 * The last swap as it came, every five seconds rather than for the first eight: the
 		 * first ones are lost from a long run's log, and with CoreAnimation's GPU renderer the

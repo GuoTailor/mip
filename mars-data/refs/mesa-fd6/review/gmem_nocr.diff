@@ -1,0 +1,318 @@
+--- /tmp/mesa-orig/mesa-26.2.5/src/gallium/drivers/freedreno/a6xx/fd6_gmem.cc	2026-10-14 23:12:24
++++ mesa-26.2.5/src/gallium/drivers/freedreno/a6xx/fd6_gmem.cc	2026-12-20 03:25:05
+@@ -8,6 +8,7 @@
+  */
+ 
+ #include <stdio.h>
++#include <pthread.h>
+ 
+ #include "pipe/p_state.h"
+ #include "util/format/u_format.h"
+@@ -434,6 +435,26 @@
+          };
+ 
+          memcpy(patch->cs, descriptor, FDL6_TEX_CONST_DWORDS * 4);
++         {
++            static uint64_t seen_fbdesc[8];
++            static uint64_t seen_bigdesc[8];
++            uint64_t *seen_tab = pfb->width >= 1000 ? seen_bigdesc : seen_fbdesc;
++            uint64_t sig = ((uint64_t)format << 32) ^ ((uint64_t)base << 8) ^
++                           ((uint64_t)(gmem->bin_w * gmem->cbuf_cpp[buf]) << 40) ^ pfb->width;
++            bool seen = false;
++            for (unsigned si = 0; si < 8; si++)
++               if (seen_tab[si] == sig) seen = true;
++            if (!seen) {
++               for (unsigned si = 0; si < 8; si++)
++                  if (!seen_tab[si]) { seen_tab[si] = sig; break; }
++               printf("annibale: fbdesc buf %d fmt %u base 0x%llx pitch %u pfb %ux%u: %08x %08x %08x %08x %08x %08x %08x %08x\n",
++                      buf, (unsigned)format, (unsigned long long)base,
++                      (unsigned)(gmem->bin_w * gmem->cbuf_cpp[buf]), pfb->width, pfb->height,
++                      descriptor[0], descriptor[1], descriptor[2], descriptor[3],
++                      descriptor[4], descriptor[5], descriptor[6], descriptor[7]);
++               fflush(stdout);
++            }
++         }
+       } else if (CHIP >= A8XX) {
+          /* base address is simply GMEM location when using GMEM tiling: */
+          uint64_t base = gmem->cbuf_base[buf];
+@@ -593,6 +614,32 @@
+    unsigned max_vsc_pipes = batch->ctx->screen->info->num_vsc_pipes;
+    int i;
+ 
++   {
++      static int big = -1;
++      if (big < 0) { const char *e = getenv("ANNIBALE_VSC_BIG"); big = e && e[0] == '1'; }
++      if (big) {
++         if (fd6_ctx->vsc_draw_strm_pitch < 0x40000) {
++            if (fd6_ctx->vsc_draw_strm) { fd_bo_del(fd6_ctx->vsc_draw_strm); fd6_ctx->vsc_draw_strm = NULL; }
++            fd6_ctx->vsc_draw_strm_pitch = 0x40000;
++         }
++         if (fd6_ctx->vsc_prim_strm_pitch < 0x80000) {
++            if (fd6_ctx->vsc_prim_strm) { fd_bo_del(fd6_ctx->vsc_prim_strm); fd6_ctx->vsc_prim_strm = NULL; }
++            fd6_ctx->vsc_prim_strm_pitch = 0x80000;
++         }
++      }
++      if (getenv("ANNIBALE_VSC_LOG")) {
++         static int logs;
++         if (logs < 12) {
++            logs++;
++            printf("annibale: vsc batch draw %u B prim %u B pitches d 0x%x p 0x%x bins %ux%u\n",
++                   batch->draw_strm_bits / 8, batch->prim_strm_bits / 8,
++                   fd6_ctx->vsc_draw_strm_pitch, fd6_ctx->vsc_prim_strm_pitch,
++                   gmem->nbins_x, gmem->nbins_y);
++            fflush(stdout);
++         }
++      }
++   }
++
+    if (batch->draw_strm_bits / 8 > fd6_ctx->vsc_draw_strm_pitch) {
+       if (fd6_ctx->vsc_draw_strm)
+          fd_bo_del(fd6_ctx->vsc_draw_strm);
+@@ -602,6 +649,9 @@
+        * frame:
+        */
+       fd6_ctx->vsc_draw_strm_pitch = align(batch->draw_strm_bits / 8, 0x4000);
++      printf("annibale: pre-resize VSC_DRAW_STRM_PITCH to 0x%x (bits 0x%x)\n",
++             fd6_ctx->vsc_draw_strm_pitch, batch->draw_strm_bits);
++      fflush(stdout);
+       mesa_logd("pre-resize VSC_DRAW_STRM_PITCH to: 0x%x",
+                 fd6_ctx->vsc_draw_strm_pitch);
+    }
+@@ -611,6 +661,9 @@
+          fd_bo_del(fd6_ctx->vsc_prim_strm);
+       fd6_ctx->vsc_prim_strm = NULL;
+       fd6_ctx->vsc_prim_strm_pitch = align(batch->prim_strm_bits / 8, 0x4000);
++      printf("annibale: pre-resize VSC_PRIM_STRM_PITCH to 0x%x (bits 0x%x)\n",
++             fd6_ctx->vsc_prim_strm_pitch, batch->prim_strm_bits);
++      fflush(stdout);
+       mesa_logd("pre-resize VSC_PRIM_STRM_PITCH to: 0x%x",
+                 fd6_ctx->vsc_prim_strm_pitch);
+    }
+@@ -710,7 +763,7 @@
+          ))
+          .add(CP_COND_WRITE5_4(.mask = ~0))
+          .add(CP_COND_WRITE5_WRITE_ADDR(control_ptr(fd6_ctx, vsc_overflow)))
+-         .add(CP_COND_WRITE5_7(.write_data = 1 + fd6_ctx->vsc_prim_strm_pitch));
++         .add(CP_COND_WRITE5_7(.write_data = 3 + fd6_ctx->vsc_prim_strm_pitch));
+    }
+ 
+    fd_pkt7(cs, CP_WAIT_MEM_WRITES, 0);
+@@ -732,6 +785,10 @@
+ 
+    unsigned buffer = vsc_overflow & 0x3;
+    unsigned size = vsc_overflow & ~0x3;
++   printf("annibale: VSC overflow 0x%x buffer %u size 0x%x draw_pitch 0x%x prim_pitch 0x%x\n",
++          vsc_overflow, buffer, size, fd6_ctx->vsc_draw_strm_pitch,
++          fd6_ctx->vsc_prim_strm_pitch);
++   fflush(stdout);
+ 
+    if (buffer == 0x1) {
+       /* VSC_DRAW_STRM overflow: */
+@@ -747,6 +804,8 @@
+       fd_bo_del(fd6_ctx->vsc_draw_strm);
+       fd6_ctx->vsc_draw_strm = NULL;
+       fd6_ctx->vsc_draw_strm_pitch *= 2;
++      printf("annibale: resized VSC_DRAW_STRM_PITCH to 0x%x\n", fd6_ctx->vsc_draw_strm_pitch);
++      fflush(stdout);
+ 
+       mesa_logd("resized VSC_PIPE_DATA_DRAW_STRIDE to: 0x%x",
+                 fd6_ctx->vsc_draw_strm_pitch);
+@@ -762,6 +821,8 @@
+       fd_bo_del(fd6_ctx->vsc_prim_strm);
+       fd6_ctx->vsc_prim_strm = NULL;
+       fd6_ctx->vsc_prim_strm_pitch *= 2;
++      printf("annibale: resized VSC_PRIM_STRM_PITCH to 0x%x\n", fd6_ctx->vsc_prim_strm_pitch);
++      fflush(stdout);
+ 
+       mesa_logd("resized VSC_PIPE_DATA_PRIM_STRIDE to: 0x%x",
+                 fd6_ctx->vsc_prim_strm_pitch);
+@@ -1209,6 +1270,25 @@
+    struct fd_screen *screen = batch->ctx->screen;
+    fd_cs cs(batch->gmem);
+ 
++   {
++      static int dumpall = -1;
++      if (dumpall < 0) {
++         const char *e = getenv("ANNIBALE_DUMP_ALL");
++         dumpall = e && e[0] == '1';
++      }
++      if (dumpall && pfb->width == 1320) {
++         printf("annibale: batch seq %u draws %u pfb %ux%u cbufs %u fmt %u,%u bins %ux%u bin %ux%u hwbin %d fbread %d\n",
++                batch->seqno, batch->num_draws, pfb->width, pfb->height,
++                pfb->nr_cbufs,
++                pfb->nr_cbufs > 0 ? (unsigned)pfb->cbufs[0].format : 0,
++                pfb->nr_cbufs > 1 ? (unsigned)pfb->cbufs[1].format : 0,
++                gmem->nbins_x, gmem->nbins_y, gmem->bin_w, gmem->bin_h,
++                (int)use_hw_binning(batch),
++                (int)!!(batch->gmem_reason & FD_GMEM_FB_READ));
++         fflush(stdout);
++      }
++   }
++
+    emit_lrz_clears<CHIP>(batch);
+ 
+    fd6_emit_restore<CHIP>(cs, batch);
+@@ -1354,6 +1434,22 @@
+    set_scissor<CHIP>(cs, x1, y1, x2, y2);
+    set_tessfactor_bo<CHIP>(cs, batch);
+ 
++   /* Darwin on annibale: the framebuffer-read descriptor points at the bin GMEM tile
++    * and is sampled through UCHE; lines cached in a previous bin alias these same GMEM
++    * addresses.  Start the render pass of every bin with UCHE empty.  This cannot live
++    * in the shared draw stream, whose copies also run in the binning pass where the VSC
++    * is a UCHE client and an invalidate drops visibility data still being produced.
++    */
++   {
++      static int tile_inv = -1;
++      if (tile_inv < 0) {
++         const char *e = getenv("ANNIBALE_TILE_INV");
++         tile_inv = !(e && e[0] == '0');
++      }
++      if (tile_inv && CHIP < A8XX && (batch->gmem_reason & FD_GMEM_FB_READ))
++         fd6_emit_flushes<CHIP>(ctx, cs, FD6_INVALIDATE_CACHE);
++   }
++
+    with_crb (cs, 150) {
+       emit_zs<CHIP>(crb, &pfb->zsbuf, batch->gmem_state);
+       emit_mrt<CHIP>(crb, pfb, batch->gmem_state);
+@@ -1388,8 +1484,15 @@
+             .bo_offset = tile->p * fd6_ctx->vsc_prim_strm_pitch,
+          ));
+ 
+-      fd_pkt7(cs, CP_SET_VISIBILITY_OVERRIDE, 1)
+-         .add(0x0);
++      {
++         static int novis = -1;
++         if (novis < 0) {
++            const char *e = getenv("ANNIBALE_NO_VIS");
++            novis = e && e[0] == '1';
++         }
++         fd_pkt7(cs, CP_SET_VISIBILITY_OVERRIDE, 1)
++            .add(novis ? 0x1 : 0x0);
++      }
+ 
+       with_crb (cs, 18) {
+          crb.add(VPC_SO_OVERRIDE(CHIP, true));
+@@ -1737,6 +1840,34 @@
+    }
+ }
+ 
++/* HackiOS diagnostic probe (ring-history family, rebase-26 patch 0027):
++ * creation-point record of the tile ring family.  The rings are created
++ * once per flushed batch rather than per draw, so the volume stays in the
++ * hundreds per second only while frames are being drawn, and the cap is
++ * sized well past the deterministic early-frame crash window this round
++ * is after.  The line exists for cross-reference: a ring in a violation
++ * printout can be matched to the submit seqno it was created for, and the
++ * kind names which prepare sequence made it -- information the transfer
++ * history itself does not carry.
++ */
++static void
++fd_probe_tile_ring_create(const char *kind, struct fd_batch *batch,
++                          struct fd_ringbuffer *ring)
++{
++   static unsigned prints;
++   uint64_t tid = 0;
++
++   if (prints >= 256)
++      return;
++   prints++;
++
++   pthread_threadid_np(NULL, &tid);
++   printf("fd tile ring create: %s ring %p submit %p seqno %u tid %llu\n",
++          kind, (void *)ring, (void *)batch->submit, batch->seqno,
++          (unsigned long long)tid);
++   fflush(stdout);
++}
++
+ template <chip CHIP>
+ static void
+ prepare_tile_setup(struct fd_batch *batch)
+@@ -1745,6 +1876,8 @@
+       batch->tile_loads =
+          fd_submit_new_ringbuffer(batch->submit, 0x1000, FD_RINGBUFFER_STREAMING);
+ 
++      fd_probe_tile_ring_create("loads", batch, batch->tile_loads);
++
+       fd_cs cs(batch->tile_loads);
+ 
+       set_blit_scissor(batch, cs);
+@@ -1758,6 +1891,8 @@
+       subpass->subpass_clears =
+          fd_submit_new_ringbuffer(batch->submit, 0x1000, FD_RINGBUFFER_STREAMING);
+ 
++      fd_probe_tile_ring_create("clears", batch, subpass->subpass_clears);
++
+       fd_cs cs(subpass->subpass_clears);
+ 
+       set_blit_scissor(batch, cs);
+@@ -1779,9 +1914,17 @@
+ fd6_emit_tile_renderprep(struct fd_batch *batch, const struct fd_tile *tile)
+ {
+    if (batch->tile_loads) {
++      static int uncond = -1;
++      if (uncond < 0) {
++         const char *e = getenv("ANNIBALE_UNCOND_LOADS");
++         uncond = e && e[0] == '1';
++      }
+       fd_cs cs(batch->gmem);
+       trace_start_tile_loads(&batch->trace, cs, batch->restore);
+-      emit_conditional_ib<CHIP>(cs, batch, tile, batch->tile_loads);
++      if (uncond)
++         fd6_emit_ib<CHIP>(cs, batch->tile_loads);
++      else
++         emit_conditional_ib<CHIP>(cs, batch, tile, batch->tile_loads);
+       trace_end_tile_loads(&batch->trace, cs);
+    }
+ }
+@@ -1899,6 +2042,8 @@
+    batch->tile_store =
+       fd_submit_new_ringbuffer(batch->submit, 0x1000, FD_RINGBUFFER_STREAMING);
+ 
++   fd_probe_tile_ring_create("store", batch, batch->tile_store);
++
+    fd_cs cs(batch->tile_store);
+ 
+    set_blit_scissor(batch, cs);
+@@ -1971,8 +2116,16 @@
+    fd6_set_render_mode<CHIP>(cs, {.mode = RM6_BIN_RESOLVE, .uses_gmem = true});
+ 
+    if (batch->tile_store) {
++      static int store_uncond = -1;
++      if (store_uncond < 0) {
++         const char *e = getenv("ANNIBALE_UNCOND_STORES");
++         store_uncond = e && e[0] == '1';
++      }
+       trace_start_tile_stores(&batch->trace, cs, batch->resolve);
+-      emit_conditional_ib<CHIP>(cs, batch, tile, batch->tile_store);
++      if (store_uncond)
++         fd6_emit_ib<CHIP>(cs, batch->tile_store);
++      else
++         emit_conditional_ib<CHIP>(cs, batch, tile, batch->tile_store);
+       trace_end_tile_stores(&batch->trace, cs);
+    }
+ 
+@@ -2161,6 +2314,13 @@
+ 
+    emit_common_init<CHIP>(cs, batch);
+ 
++   /* Darwin on annibale: the sysmem framebuffer-read descriptor addresses the surface in
++    * memory; start its single pass with UCHE empty so lines cached for an earlier pass do
++    * not shadow it.  (The GMEM half is in fd6_emit_tile_prep.)
++    */
++   if (CHIP < A8XX && (batch->gmem_reason & FD_GMEM_FB_READ))
++      fd6_emit_flushes<CHIP>(batch->ctx, cs, FD6_INVALIDATE_CACHE);
++
+    patch_fb_read_sysmem<CHIP>(batch);
+ }
+ 
+@@ -2212,6 +2372,9 @@
+                      FD6_INVALIDATE_CCHE |
+                      FD6_FLUSH_CACHE |
+                      FD6_WAIT_FOR_IDLE;
++
++   if (CHIP >= A8XX)
++      batch->barrier |= FD6_WAIT_FOR_ME;
+ 
+    if (!batch->nondraw)
+       batch->barrier |= FD6_FLUSH_CCU_DEPTH | FD6_INVALIDATE_CCU_DEPTH;

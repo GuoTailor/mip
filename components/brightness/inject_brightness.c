@@ -21,6 +21,12 @@
  * whose framework is loaded later (a Control Center module's) is looked for again once an image is loaded, on the
  * main queue: the Objective-C runtime tells of a new image with its own lock held, and looking a class up takes it.
  *
+ * iOS 26's Control Center (DisplayModule) and Settings' Display & Brightness pane (DBSBrightnessManager) call
+ * the BackBoardServices C functions BKSDisplayBrightnessSet/GetCurrent: the kernel has no AppleARMBacklight
+ * IOKit service for backboardd's CoreBrightness to drive, so those calls do not reach the panel. The library
+ * interposes the BKS functions, and because the framework reaches them through dyld shared-cache stubs that
+ * bypass __DATA,__interpose, also hooks DBSBrightnessManager's backlightValue: / setBacklightValue:specifier:.
+ *
  * Boot-arg bl_trace=1: every key set or asked for through these methods, with its value, on standard error
  * (to find the keys of a newer Darwin).
  */
@@ -182,6 +188,172 @@ copy_property(int which, id self, SEL selector, id key)
 	return theirs;
 }
 
+/*
+ * iOS 26's Control Center (DisplayModule) and Settings' Display & Brightness slider do not go through
+ * BrightnessSystemClient's setProperty:forKey: DisplayBrightness; they call BackBoardServices'
+ * BKSDisplayBrightnessSet(float 0..1, display), which sends the value to backboardd's CoreBrightness
+ * (BLControl) over XPC. That path wants an AppleARMBacklight IOKit service (none here), so the value
+ * goes nowhere and the slider snaps back. Interpose the exported functions (dyld __DATA,__interpose)
+ * so the same hw.backlight sysctls see the slider and the displayed position comes from the kernel.
+ */
+extern void BKSDisplayBrightnessSet(float level, unsigned int display);
+extern void BKSDisplayBrightnessSetWithImplicitTransaction(float level, unsigned int display);
+extern float BKSDisplayBrightnessGetCurrent(void);
+extern void BKSDisplayBrightnessSetAutoBrightnessEnabled(unsigned char enabled);
+extern unsigned char BKSDisplayBrightnessIsBrightnessLevelControlAvailable(void);
+
+static void
+bks_trace(const char *what, double value)
+{
+	char line[160];
+
+	if (!trace) {
+		return;
+	}
+	snprintf(line, sizeof(line), "hakios-brightness: %s: %s = %g\n", process, what, value);
+	say(line);
+}
+
+static void
+bks_set(float level, unsigned int display)
+{
+	int value;
+
+	if (!(level == level)) {
+		return;
+	}
+	level = level < 0.0f ? 0.0f : level > 1.0f ? 1.0f : level;
+	value = (int)(level * 1000.0f + 0.5f);
+	write_value("hw.backlight.level", value);
+	bks_trace("BKSDisplayBrightnessSet", level);
+	(void)display;
+}
+
+static float
+bks_get(void)
+{
+	int automatic = 0, value = 0;
+	float level;
+
+	if (!(read_value("hw.backlight.auto", &automatic) && automatic ? read_value("hw.backlight.shown", &value) :
+	    read_value("hw.backlight.level", &value))) {
+		return 0.0f;
+	}
+	level = (float)value / 1000.0f;
+	bks_trace("BKSDisplayBrightnessGetCurrent", level);
+	return level;
+}
+
+static void
+bks_set_auto(unsigned char enabled)
+{
+	write_value("hw.backlight.auto", enabled ? 1 : 0);
+	bks_trace("BKSDisplayBrightnessSetAutoBrightnessEnabled", enabled ? 1 : 0);
+}
+
+static unsigned char
+bks_available(void)
+{
+	return 1;
+}
+
+__attribute__((used)) static struct {
+	const void *ours, *theirs;
+} bks_interposed[] __attribute__((section("__DATA,__interpose"))) = {
+	{ (const void *)bks_set, (const void *)BKSDisplayBrightnessSet },
+	{ (const void *)bks_set, (const void *)BKSDisplayBrightnessSetWithImplicitTransaction },
+	{ (const void *)bks_get, (const void *)BKSDisplayBrightnessGetCurrent },
+	{ (const void *)bks_set_auto, (const void *)BKSDisplayBrightnessSetAutoBrightnessEnabled },
+	{ (const void *)bks_available, (const void *)BKSDisplayBrightnessIsBrightnessLevelControlAvailable },
+};
+
+static bool types_of(Method m, char *out, size_t size);
+
+typedef id (*dbs_get_fn)(id, SEL, id);
+typedef void (*dbs_set_fn)(id, SEL, id, id);
+static dbs_get_fn dbs_get_original;
+static dbs_set_fn dbs_set_original;
+static bool dbs_checked;
+
+/*
+ * Settings' Display & Brightness pane (DBSBrightnessManager) calls BKSDisplayBrightnessGetCurrent/Set through
+ * a dyld shared-cache stub that jumps straight to BackBoardServices, bypassing __DATA,__interpose. Hook its
+ * PSSpecifier getter and setter at the framework's own boundary instead.
+ */
+static id
+dbs_get(id self, SEL selector, id specifier)
+{
+	int automatic = 0, value = 0;
+	double level;
+	Class nsc = (Class)objc_getClass("NSNumber");
+
+	if (read_value("hw.backlight.auto", &automatic) && automatic) {
+		if (!read_value("hw.backlight.shown", &value)) {
+			return dbs_get_original != NULL ? dbs_get_original(self, selector, specifier) : NULL;
+		}
+	} else if (!read_value("hw.backlight.level", &value)) {
+		return dbs_get_original != NULL ? dbs_get_original(self, selector, specifier) : NULL;
+	}
+	level = (double)value / 1000.0;
+	bks_trace("DBSBrightnessManager backlightValue", level);
+	if (nsc != NULL) {
+		return ((id (*)(id, SEL, float))objc_msgSend)((id)nsc, sel_registerName("numberWithFloat:"),
+		    (float)level);
+	}
+	return dbs_get_original != NULL ? dbs_get_original(self, selector, specifier) : NULL;
+}
+
+static void
+dbs_set(id self, SEL selector, id value, id specifier)
+{
+	double level;
+	int raw;
+
+	if (value != NULL) {
+		level = ((float (*)(id, SEL))objc_msgSend)(value, sel_registerName("floatValue"));
+		if (level == level) {
+			level = level < 0.0 ? 0.0 : level > 1.0 ? 1.0 : level;
+			raw = (int)(level * 1000.0 + 0.5);
+			write_value("hw.backlight.level", raw);
+			bks_trace("DBSBrightnessManager setBacklightValue", level);
+		}
+	}
+	if (dbs_set_original != NULL) {
+		dbs_set_original(self, selector, value, specifier);
+	}
+}
+
+static void
+hook_dbs(void)
+{
+	Class cls;
+	Method get, set;
+	char get_types[32] = "?", set_types[32] = "?", line[256];
+
+	if (__atomic_load_n(&dbs_checked, __ATOMIC_ACQUIRE)) {
+		return;
+	}
+	cls = objc_getClass("DBSBrightnessManager");
+	if (cls == NULL) {
+		return;
+	}
+	__atomic_store_n(&dbs_checked, true, __ATOMIC_RELEASE);
+	get = class_getInstanceMethod(cls, sel_registerName("backlightValue:"));
+	set = class_getInstanceMethod(cls, sel_registerName("setBacklightValue:specifier:"));
+	if (get != NULL && types_of(get, get_types, sizeof(get_types)) && strcmp(get_types, "@@:@") == 0) {
+		dbs_get_original = (dbs_get_fn)method_getImplementation(get);
+		method_setImplementation(get, (IMP)dbs_get);
+	}
+	if (set != NULL && types_of(set, set_types, sizeof(set_types)) && strcmp(set_types, "v@:@@") == 0) {
+		dbs_set_original = (dbs_set_fn)method_getImplementation(set);
+		method_setImplementation(set, (IMP)dbs_set);
+	}
+	snprintf(line, sizeof(line), "hakios-brightness: %s: DBSBrightnessManager backlightValue: %s (%s), "
+	    "setBacklightValue:specifier: %s (%s)\n", process, dbs_get_original ? "ours" : "LEFT ALONE", get_types,
+	    dbs_set_original ? "ours" : "LEFT ALONE", set_types);
+	say(line);
+}
+
 static signed char client_set(id s, SEL c, id v, id k) { return set_property(CLIENT, s, c, v, k); }
 static signed char server_set(id s, SEL c, id v, id k) { return set_property(SERVER, s, c, v, k); }
 static id client_copy(id s, SEL c, id k) { return copy_property(CLIENT, s, c, k); }
@@ -247,6 +419,7 @@ hook_late(void *context __attribute__((unused)))
 	for (int which = 0; which < CLASSES; which++) {
 		hook(which);
 	}
+	hook_dbs();
 }
 
 /*
@@ -257,7 +430,7 @@ hook_late(void *context __attribute__((unused)))
 static void
 image_loaded(const struct mach_header *header __attribute__((unused)))
 {
-	bool wanted = false;
+	bool wanted = !__atomic_load_n(&dbs_checked, __ATOMIC_ACQUIRE);
 
 	for (int which = 0; which < CLASSES; which++) {
 		wanted = wanted || !__atomic_load_n(&looked[which], __ATOMIC_ACQUIRE);
@@ -299,5 +472,6 @@ brightness_init(void)
 	for (int which = 0; which < CLASSES; which++) {
 		hook(which);
 	}
+	hook_dbs();
 	objc_addLoadImageFunc(image_loaded);
 }

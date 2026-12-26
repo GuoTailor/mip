@@ -58,7 +58,7 @@ static uint32_t tl_console = 2;         /* 2: not yet looked up */
 void
 hakios_tl(const char *format, ...)
 {
-	char line[192];
+	char line[512];
 	va_list list;
 
 	va_start(list, format);
@@ -148,6 +148,27 @@ sysctl_restart_phone SYSCTL_HANDLER_ARGS
 SYSCTL_DECL(_kern_hakios);
 SYSCTL_PROC(_kern_hakios, OID_AUTO, restart_phone, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
     sysctl_restart_phone, "I", "1: restart the whole phone (PSCI SYSTEM_RESET), into Android");
+
+/*
+ * kern.hakios.hostcmd: the last command the host sent through the loader ("oem sh TEXT"), as
+ * "SEQ TEXT", for a UI-automation agent in userland (rwtouch server). The loader writes the
+ * command into the shared loader live area (arch/arm64/kernel/loader_return.c).
+ */
+extern uint64_t hakios_host_command(char *text, size_t size);
+
+static int
+sysctl_hostcmd SYSCTL_HANDLER_ARGS
+{
+	char text[120], out[160];
+	uint64_t seq;
+
+	seq = hakios_host_command(text, sizeof(text));
+	snprintf(out, sizeof(out), "%llu %s", (unsigned long long)seq, text);
+	return sysctl_handle_string(oidp, out, sizeof(out), req);
+}
+
+SYSCTL_PROC(_kern_hakios, OID_AUTO, hostcmd, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
+    sysctl_hostcmd, "A", "the last command from the host through the loader, as SEQ TEXT");
 
 /* With touch_lock held. */
 static void

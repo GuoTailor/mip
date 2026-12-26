@@ -16,11 +16,12 @@ struct adreno_board_profile {
 	uint32_t alt_bins[2];
 	uint32_t chip_id, gmem_bytes, primitive_fifo, hang_cycles;
 	uint32_t uche_cmdq_config;              /* 0: not written */
-	uint32_t speed_fuse, gaming_fuse, highest_bank_bit;
+	uint32_t speed_fuse, gaming_fuse, highest_bank_bit, speed_fuse_bits;
+	uint64_t zap_memory;                    /* 0: the A642's first phones */
 	uint32_t gcc_debug_gpucc;
 	bool zap_must_authenticate;             /* stop when TrustZone does not confirm the zap shader */
 	uint32_t speed_count, default_speed;    /* speeds[0] is "off": the board's speeds follow from 1 */
-	struct adreno_speed speeds[6];
+	struct adreno_speed speeds[13];
 };
 
 /* A642's patch high nibble encodes target, not patch: GMU expects it in [31:28]. */
@@ -41,7 +42,7 @@ adreno_profile_for_board(void)
 	struct adreno_board_profile *p = &adreno_of_board;
 
 	if (!hakios_board_has(HAKIOS_HAS_GPU_A660) || board->gpu.chip_id == 0 || board->gpu.speed_count == 0 ||
-	    board->gpu.speed_count > 5) {
+	    board->gpu.speed_count > 12) {
 		return NULL;
 	}
 	p->board = board->name;
@@ -56,7 +57,9 @@ adreno_profile_for_board(void)
 	p->hang_cycles = board->gpu.hang_cycles;
 	p->uche_cmdq_config = board->gpu.uche_cmdq_config;
 	p->speed_fuse = board->gpu.speed_fuse;
+	p->speed_fuse_bits = board->gpu.speed_fuse_bits;
 	p->gaming_fuse = board->gpu.gaming_fuse;
+	p->zap_memory = board->adreno.zap_memory;
 	p->highest_bank_bit = board->gpu.highest_bank_bit;
 	p->gcc_debug_gpucc = board->gpu.gcc_debug_gpucc;
 	p->zap_must_authenticate = board->gpu.zap_must_authenticate != 0;

@@ -1,0 +1,16 @@
+# ccfinal: with the ARM64E user-visible subtype (loadable modules non-empty), rebuild the Control Center state
+/hakios/bin/oslog --boot &
+/hakios/bin/rwtouch wait 50 swipe 0.5 0.985 0.5 0.3 200 wait 5 tap 0.678 0.382
+/hakios/bin/rwtouch wait 30
+/hakios/bin/rwtouch rm /private/var/mobile/Library/ControlCenter/ControlsIconState.plist
+/hakios/bin/rwtouch rm /private/var/mobile/Library/ControlCenter/ControlsMigrationSettings.plist
+/hakios/bin/rwtouch kill SpringBoard
+/hakios/bin/rwtouch wait 45
+/hakios/bin/rwtouch swipe 0.5 0.985 0.5 0.3 200 wait 3
+/hakios/bin/rwtouch swipe 0.92 0.01 0.92 0.45 250 wait 10
+echo ccfinal-cc
+/hakios/bin/rwtouch ls /private/var/mobile/Library/ControlCenter 20
+/hakios/bin/rwtouch b64 /private/var/mobile/Library/ControlCenter/ControlsIconState.plist 8192
+/hakios/bin/rwtouch grep /private/var/tmp/oslog-boot.txt com.apple.ControlCenter:ControlsDataPersistence|ModuleInstance|Loadable.module|Migrate|Migrat 67108864 1200
+echo ccfinal-done
+/hakios/bin/rwtouch wait 3000

@@ -1,0 +1,10 @@
+wait-log 180 bt-uart: identification complete
+wait 30
+cmd ps
+cmd sysctl kern.hakios.wifi_awdl_listen 2437
+wait 8
+cmd sysctl kern.hakios.wifi_awdl_listen
+cmd tail /private/var/tmp/oslog-boot.txt 150
+log awdl3
+battery 20
+stop

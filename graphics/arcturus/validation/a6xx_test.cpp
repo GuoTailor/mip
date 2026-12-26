@@ -282,9 +282,9 @@ TEST(a6xx_private_memory_fields_are_scaled) {
     CHECK_EQ(A6XX_SP_CS_PVT_MEM_SIZE_TOTALPVTMEMSIZE(0x3ffff000), 0x3ffffu);
     CHECK_EQ(A6XX_SP_CS_PVT_MEM_HW_STACK_OFFSET_OFFSET(0x800), 1u);
     CHECK_EQ(A6XX_SP_CS_PVT_MEM_HW_STACK_OFFSET_OFFSET(0x10000), 0x20u);
-    // this chip: 4096 fibers per SP, 2 SPs; a 512-byte private memory per fiber is 2 MiB per SP, 4 MiB in all
+    // this chip: 4096 fibers per SP, 3 SPs; a 512-byte private memory per fiber is 2 MiB per SP, 6 MiB in all
     CHECK_EQ(kFibersPerSp, 4096u);
-    CHECK_EQ(kNumSpCores, 2u);
+    CHECK_EQ(kNumSpCores, 3u);
     CHECK_EQ(A6XX_SP_CS_PVT_MEM_SIZE_TOTALPVTMEMSIZE(512 * kFibersPerSp), 512u);
 }
 

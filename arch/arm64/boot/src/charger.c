@@ -3,17 +3,8 @@ static void print(const char *fmt, ...);
 static void flush_log(void);
 static void put_char(char c);
 
-/* A voltage-only fallback is deliberately conservative; the real QG SOC wins whenever available. */
-static int
-soc_from_voltage(uint32_t mv)
-{
-	if (mv <= 3300) return 0;
-	if (mv < 3700) return (int)((mv - 3300) * 10 / 400);
-	if (mv < 3900) return 10 + (int)((mv - 3700) * 40 / 200);
-	if (mv < 4200) return 50 + (int)((mv - 3900) * 40 / 300);
-	if (mv < 4400) return 90 + (int)((mv - 4200) * 10 / 200);
-	return 100;
-}
+/* The kernel and the loader judge the firmware's gauge with the same charge rules (battery_core.h). */
+#include "../../../../drivers/board/battery_core.h"
 
 /* Read-only status query.  No TakeAction call and no charger-limit writes are made here. */
 static void
@@ -25,7 +16,7 @@ charger_poll(void)
 	efi_status s;
 	efi_status presence_status = (efi_status)-1, charger_status = (efi_status)-1;
 	efi_status voltage_status = (efi_status)-1, gauge_status = (efi_status)-1;
-	int have_soc = 0, have_voltage = 0;
+	int have_voltage = 0, gauge_soc = -1;
 
 	if (!charger_enabled) {
 		return;
@@ -35,13 +26,13 @@ charger_poll(void)
 	charger_shared.sequence++;
 	__asm__ volatile ("dmb ish" ::: "memory");
 	if (CHARGER_EX != NULL) {
-		presence_status = CHARGER_EX->get_battery_presence(CHARGER_EX, &present);
+		presence_status = CHARGER_EX->get_battery_presence(&present);
 		s = presence_status;
 		if (!EFI_ERROR(s) && present) flags |= LOADER_BATTERY_PRESENT;
-		charger_status = CHARGER_EX->get_charger_presence(CHARGER_EX, &plugged);
+		charger_status = CHARGER_EX->get_charger_presence(&plugged);
 		s = charger_status;
 		if (!EFI_ERROR(s) && plugged) flags |= LOADER_BATTERY_CHARGER_PRESENT;
-		voltage_status = CHARGER_EX->get_battery_voltage(CHARGER_EX, &voltage);
+		voltage_status = CHARGER_EX->get_battery_voltage(&voltage);
 		s = voltage_status;
 		if (!EFI_ERROR(s) && voltage >= 2500 && voltage <= 5000) {
 			have_voltage = 1;
@@ -50,7 +41,7 @@ charger_poll(void)
 		}
 	}
 	if (QCOM_CHARGER != NULL) {
-		gauge_status = QCOM_CHARGER->get_charging_action(QCOM_CHARGER, &action, &status, 0);
+		gauge_status = QCOM_CHARGER->get_charging_action(&action, &status, 0);
 		s = gauge_status;
 		if (!EFI_ERROR(s)) {
 			charger_shared.charger_action = action;
@@ -61,30 +52,30 @@ charger_poll(void)
 			}
 			/*
 			 * GetChargingAction returns the firmware's state of charge in word [2] of its
-			 * output (confirmed by dumping the raw buffer on this device). We use it as-is
-			 * EXCEPT when the fuel gauge is clearly not ready yet: right after initialize()
-			 * it can report a near-empty SOC while the cell voltage says otherwise, which is
-			 * where the old "shows 1% on a half-full battery" came from. A Li-ion cell above
-			 * ~3.6 V is never under 5%, so in that case we distrust the gauge and fall back to
-			 * the voltage estimate below until it settles.
+			 * output (confirmed by dumping the raw buffer on this device). It can be stale
+			 * or stuck (15% for a much fuller cell on this driver); judge it against the
+			 * voltage's charge with the kernel's own rules (battery_core.h), so getvar
+			 * battery and the kernel's /private/var cache see the same number.
 			 */
 			if (status.state_of_charge >= 0 && status.state_of_charge <= 100) {
-				int vmv = have_voltage ? charger_shared.voltage_mv : 0;
-				if (status.state_of_charge < 5 && vmv > 3600) {
-					/* fuel gauge not settled; leave it to the voltage fallback */
-				} else {
-					charger_shared.soc_percent = status.state_of_charge;
-					have_soc = 1;
-					flags |= LOADER_BATTERY_VALID;
-				}
+				gauge_soc = status.state_of_charge;
 			}
 			charger_shared.current_ma = status.charge_current_ma;
 			charger_shared.temperature_c = status.battery_temperature_c;
 		}
 	}
-	if (!have_soc && have_voltage) {
-		charger_shared.soc_percent = soc_from_voltage((uint32_t)charger_shared.voltage_mv);
-		flags |= LOADER_BATTERY_VALID | LOADER_BATTERY_SOC_ESTIMATED;
+	if (gauge_soc >= 0 || have_voltage) {
+		int discharge_ma = charger_shared.current_ma;
+		int tenths;
+
+		if (discharge_ma > BAT_MOST_MA) discharge_ma = BAT_MOST_MA;
+		if (discharge_ma < -BAT_MOST_MA) discharge_ma = -BAT_MOST_MA;
+		tenths = bat_estimate_tenths(gauge_soc, 0, have_voltage ? charger_shared.voltage_mv : -1, discharge_ma);
+		charger_shared.soc_percent = (tenths + 5) / 10;
+		flags |= LOADER_BATTERY_VALID;
+		if (gauge_soc < 0 || tenths != gauge_soc * 10) {
+			flags |= LOADER_BATTERY_SOC_ESTIMATED;
+		}
 	}
 	if (plugged && charger_shared.soc_percent < 100) {
 		flags |= LOADER_BATTERY_CHARGING;

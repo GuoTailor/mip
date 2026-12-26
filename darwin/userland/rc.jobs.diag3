@@ -1,0 +1,11 @@
+# diag3: unlock, then base64-dump Control Center configuration and SpringBoard/chronod preferences
+/hakios/bin/rwtouch wait 45 swipe 0.5 0.985 0.5 0.3 200 wait 5 tap 0.678 0.382 wait 35
+/hakios/bin/rwtouch b64 /private/var/mobile/Library/ControlCenter/ModuleConfiguration.plist
+/hakios/bin/rwtouch b64 /private/var/mobile/Library/ControlCenter/ControlsIconState.plist
+/hakios/bin/rwtouch b64 /private/var/mobile/Library/ControlCenter/ControlsMigrationSettings.plist
+/hakios/bin/rwtouch b64 /private/var/mobile/Library/Preferences/com.apple.springboard.plist
+/hakios/bin/rwtouch b64 /private/var/mobile/Library/Preferences/com.apple.chronod.plist
+/hakios/bin/rwtouch ls /private/var/mobile/Containers/Data/System 60
+/hakios/bin/rwtouch ls /private/var/containers/Shared/SystemGroup/systemgroup.com.apple.lsd.iconscache 30
+echo b64-done
+/hakios/bin/rwtouch wait 3600

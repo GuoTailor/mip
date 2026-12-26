@@ -783,6 +783,33 @@ reinterpret_float(struct air_ctx *c, const struct air_type *t, nir_def *bits)
    return nir_mov(&c->b, bits); /* same bits, and NIR tracks the type by use */
 }
 
+/* An inline sampler the shader declares itself (Metal's constexpr sampler),
+ * including the Metal 1.0 form whose state is an inttoptr constant of
+ * struct._sampler_t rather than an __air_sampler_state global. The index goes
+ * after every sampler the API binds, as plan_globals does for __air_sampler_state.
+ */
+static unsigned
+add_inline_sampler(struct air_ctx *c, const char *name, uint64_t word)
+{
+   unsigned next = 0;
+   struct air_shader_info *info = c->info;
+
+   for (unsigned k = 0; k < info->num_resources; k++)
+      if (info->resources[k].kind == AIR_RESOURCE_SAMPLER)
+         next = MAX2(next, info->resources[k].index + 1);
+
+   info->resources = reralloc(c->mem_ctx, info->resources, struct air_resource,
+                              info->num_resources + 1);
+   info->resources[info->num_resources++] = (struct air_resource) {
+      .kind = AIR_RESOURCE_SAMPLER, .index = next, .read = true,
+      .param = ~0u, .name = name,
+      .inline_sampler = true, .sampler_state = word,
+      .sampler = air_decode_sampler_state(word),
+      .raster_order_group = -1, .argbuf_set = ~0u, .argbuf_id = ~0u,
+   };
+   return next;
+}
+
 static struct air_val *
 air_constant_val(struct air_ctx *c, const struct air_constant *k)
 {
@@ -790,8 +817,21 @@ air_constant_val(struct air_ctx *c, const struct air_constant *k)
 
    switch (k->ckind) {
    case AIR_CONST_INT:
-   case AIR_CONST_FLOAT:
       return air_val_ssa(c, reinterpret_float(c, t, scalar_constant(c, air_type_scalar(t), k->u)));
+
+   case AIR_CONST_FLOAT:
+      /* a float vector splat arrives as one FLOAT record of the vector type */
+      if (t->kind == AIR_TYPE_VECTOR) {
+         nir_def *comps[NIR_MAX_VEC_COMPONENTS];
+         nir_def *one;
+         if (t->count > NIR_MAX_VEC_COMPONENTS)
+            return air_error(c, "instruction: a vector constant of %u elements", (unsigned) t->count), NULL;
+         one = reinterpret_float(c, t->elem, scalar_constant(c, t->elem, k->u));
+         for (unsigned i = 0; i < t->count; i++)
+            comps[i] = one;
+         return air_val_ssa(c, nir_vec(&c->b, comps, t->count));
+      }
+      return air_val_ssa(c, reinterpret_float(c, t, scalar_constant(c, t, k->u)));
 
    case AIR_CONST_NULL:
       if (t->kind == AIR_TYPE_POINTER) {
@@ -862,6 +902,31 @@ air_constant_val(struct air_ctx *c, const struct air_constant *k)
    }
 
    case AIR_CONST_EXPR:
+      /* Metal 1.0's inline sampler: a constexpr sampler's state arrives as an
+       * inttoptr of a tagged 20-bit word to struct._sampler_t in address space 2.
+       * The immediate has no LOD limit fields, so use Metal's defaults.
+       */
+      if (k->expr_op == AIR_OP_CAST && k->expr_sub == AIR_CAST_INTTOPTR &&
+          k->num_operands == 1 && k->base.type->kind == AIR_TYPE_POINTER &&
+          k->base.type->addrspace == 2 && k->base.type->elem &&
+          k->base.type->elem->opaque && k->base.type->elem->name &&
+          !strcmp(k->base.type->elem->name, "struct._sampler_t")) {
+         const uint64_t tag = 1ull << 63;
+         uint64_t word;
+         if (!air_const_uint(k->operands[0], &word) || (word & ~0xfffffull) != tag)
+            return air_error(c, "instruction: unsupported legacy sampler state"), NULL;
+         word |= 0x7bffull << 40;
+         struct air_ptr p = { .class = AIR_PTR_SAMPLER };
+         for (unsigned i = 0; i < c->info->num_resources; i++) {
+            const struct air_resource *r = &c->info->resources[i];
+            if (r->inline_sampler && r->sampler_state == word) {
+               p.binding = r->index;
+               return air_val_ptr(c, p);
+            }
+         }
+         p.binding = add_inline_sampler(c, "legacy_inline_sampler", word);
+         return air_val_ptr(c, p);
+      }
       /* with opaque pointers the only constant expression left in the corpus
        * is a pointer bitcast, which is the pointer itself
        */
@@ -1768,8 +1833,29 @@ load_sysval(struct air_ctx *c, enum air_sysval sv)
    case AIR_SV_THREADS_PER_TG: return nir_load_workgroup_size(&c->b);
    case AIR_SV_TGS_PER_GRID: return nir_load_num_workgroups(&c->b);
    case AIR_SV_THREAD_INDEX_TG: return nir_load_local_invocation_index(&c->b);
-   case AIR_SV_THREADS_PER_GRID:
-      return nir_imul(&c->b, nir_load_num_workgroups(&c->b), nir_load_workgroup_size(&c->b));
+   case AIR_SV_THREADS_PER_GRID: {
+      /* Metal's threads_per_grid: the threads of the grid, which for dispatchThreads: is the
+       * count the application asked for and not the rounded-up groups the GPU runs. The last
+       * group of an axis is short by the remainder compute.cpp packs, 10 bits an axis, in the
+       * driver params' work_dim word (guard_compute_grid below reads the same word); a zero
+       * field is a whole last group.
+       */
+      nir_def *nwg = nir_load_num_workgroups(&c->b);
+      nir_def *size = nir_load_workgroup_size(&c->b);
+      nir_def *full = nir_imul(&c->b, nwg, size);
+      nir_def *word = nir_load_work_dim(&c->b);
+      nir_def *comps[3];
+      for (unsigned i = 0; i < 3; i++) {
+         nir_def *rem = nir_iand(&c->b, nir_ishr_imm(&c->b, word, 10 * i), nir_imm_int(&c->b, 0x3ff));
+         nir_def *part = nir_iadd(&c->b,
+                                  nir_imul(&c->b, nir_iadd_imm(&c->b, nir_channel(&c->b, nwg, i), -1),
+                                           nir_channel(&c->b, size, i)),
+                                  rem);
+         comps[i] = nir_bcsel(&c->b, nir_ine(&c->b, rem, nir_imm_int(&c->b, 0)), part,
+                              nir_channel(&c->b, full, i));
+      }
+      return nir_vec(&c->b, comps, 3);
+   }
    case AIR_SV_SIMD_LANE: return nir_load_subgroup_invocation(&c->b);
    case AIR_SV_SIMD_INDEX: return nir_load_subgroup_id(&c->b);
    case AIR_SV_SIMD_WIDTH: return nir_load_subgroup_size(&c->b);
@@ -5228,6 +5314,15 @@ val_holds_ptr(const struct air_val *v)
    return false;
 }
 
+/* phis and call arguments that choose between texture or sampler handles: defined with the phi resolver below,
+ * named here because a call's arguments are classified long before it */
+#define CHOICE_PHI_LEAVES_MOST 16
+static bool val_handle_class(const struct air_val *v, enum air_ptr_class *cls);
+static bool choice_collect_leaves(struct air_val *v, struct air_val **leaves, unsigned *n, unsigned most);
+static nir_def *choice_index_at(struct air_ctx *c, struct air_val *v, struct air_val **leaves, unsigned n);
+static struct air_val *handle_choice_from_index(struct air_ctx *c, struct air_val *v, nir_def *which,
+                                                struct air_val **leaves_out, unsigned *n_out);
+
 /* -- an aggregate handed to a call of a module function -------------------
  *
  * A NIR function parameter carries a NUMBER -- a scalar, or a vector of them.
@@ -5734,9 +5829,15 @@ translate_callee(struct air_ctx *c, const struct air_function *f,
        * soundness rests on every use being in one block of one function.
        */
       if (argv && argv[i] && argv[i]->kind == AIR_VAL_PTR_SELECT) {
-         air_error(c, "intrinsic: a call passing a pointer chosen at run time as "
-                      "argument %u", i);
-         return NULL;
+         /* a choice among texture or sampler handles crosses as its leaf index (a 32-bit parameter), the
+          * callee rebuilding the choice in its own impl; anything else is still refused */
+         enum air_ptr_class hcls;
+
+         if (!val_handle_class(argv[i], &hcls)) {
+            air_error(c, "intrinsic: a call passing a pointer chosen at run time as "
+                         "argument %u", i);
+            return NULL;
+         }
       }
       /* A SLOT used to be refused outright here, as a latent cross-function
        * def/use nothing asked for. Something does ask for it now -- the four
@@ -5794,6 +5895,14 @@ translate_callee(struct air_ctx *c, const struct air_function *f,
             nargparams++;
             continue;
          }
+         /* a chosen texture or sampler: its leaf index, as a parameter */
+         {
+            enum air_ptr_class hcls;
+            if (argv && argv[i] && val_handle_class(argv[i], &hcls)) {
+               nargparams++;
+               continue;
+            }
+         }
          /* a slot's value leaves, which are the caller's defs: slot_arg_leaves */
          unsigned ns = 0;
          if (!slot_arg_leaves(c, argv ? argv[i] : NULL, NULL, &ns)) {
@@ -5844,6 +5953,14 @@ translate_callee(struct air_ctx *c, const struct air_function *f,
          if (ptr_offset_to_pass(argv ? argv[i] : NULL)) {
             fn->params[idx++] = (nir_parameter){ .num_components = 1, .bit_size = 32 };
             continue;
+         }
+         /* a chosen texture or sampler: its leaf index */
+         {
+            enum air_ptr_class hcls;
+            if (argv && argv[i] && val_handle_class(argv[i], &hcls)) {
+               fn->params[idx++] = (nir_parameter){ .num_components = 1, .bit_size = 32 };
+               continue;
+            }
          }
          /* a slot's value leaves. Each parameter is declared from its own def's
           * shape and the source is passed unconverted, so the two match by
@@ -5941,6 +6058,24 @@ translate_callee(struct air_ctx *c, const struct air_function *f,
             pp.offset = nir_load_param(&c->b, pidx++);
             air_set(c, &f->args[i], air_val_ptr(c, pp));
             continue;
+         }
+         /* a chosen texture or sampler: rebuilt here on the index parameter, so every condition of the
+          * choice is a def of this function's own impl */
+         {
+            enum air_ptr_class hcls;
+            if (argv[i] && val_handle_class(argv[i], &hcls)) {
+               nir_def *which = nir_load_param(&c->b, pidx++);
+               struct air_val *bound = handle_choice_from_index(c, argv[i], which, NULL, NULL);
+               if (!bound) {
+                  air_error(c, "intrinsic: a call passing a chosen texture or sampler as "
+                               "argument %u that names more than %u handles", i,
+                            CHOICE_PHI_LEAVES_MOST);
+                  ok = false;
+                  break;
+               }
+               air_set(c, &f->args[i], bound);
+               continue;
+            }
          }
          /* A SLOT: a new slot of the same type for this function, filled with
           * the caller's resolutions rebuilt here and its values read out of the
@@ -6174,6 +6309,26 @@ air_call_in_module(struct air_ctx *c, const struct air_inst *in, const char *nam
     */
    for (unsigned i = 0; i < f->num_args; i++) {
       if (!is_param[i]) {
+         /* a chosen texture or sampler: the leaf index, as translate_callee counted and declared it */
+         {
+            enum air_ptr_class hcls;
+            if (argv[i] && val_handle_class(argv[i], &hcls)) {
+               struct air_val *leaves[CHOICE_PHI_LEAVES_MOST];
+               unsigned nl = 0;
+               nir_def *w;
+
+               if (!choice_collect_leaves(argv[i], leaves, &nl, CHOICE_PHI_LEAVES_MOST))
+                  return air_error(c, "intrinsic: a call passing a chosen texture or sampler as "
+                                      "argument %u that names more than %u handles", i,
+                                   CHOICE_PHI_LEAVES_MOST);
+               w = choice_index_at(c, argv[i], leaves, nl);
+               if (!w)
+                  return air_error(c, "intrinsic: a call passing a chosen texture or sampler as "
+                                      "argument %u on a condition that is not one bit", i);
+               call->params[idx++] = nir_src_for_ssa(w);
+               continue;
+            }
+         }
          /* a bound pointer's byte offset, if it is a value: ptr_offset_to_pass.
           * Narrowed to the 32 bits air_ptr documents an offset as and the
           * parameter declares, because a gep of an i64 index can leave a wider
@@ -6985,10 +7140,196 @@ store_pointer_phi_places(struct air_ctx *c, const struct ptr_phi *pp, const stru
                        "none of them");
 }
 
+/* -- phis between texture or sampler handles ------------------------------
+ *
+ * A texture or sampler is not a NIR value: it is resolved to a binding while translating (air_ptr), and tex_handle
+ * wants that resolution, not an SSA def. A phi or select between two of them can still be kept, the way a select
+ * between two argument-buffer members is (AIR_VAL_PTR_SELECT): a texture operation on the chosen handle runs on each
+ * leaf and selects the results (texture_op in air_intrinsics.c). MercuryPoster's space::rasterizeBackgroundFragment
+ * picks a light's gobo texture that way -- goboTexture or secondaryGoboTexture by the light's goboType, and the
+ * tertiary and quaternary ones behind a function constant -- and passes the result to evaluateLight, which samples it.
+ */
+
+/* all of V's leaves are texture or sampler handles of one class */
+static bool
+val_handle_class(const struct air_val *v, enum air_ptr_class *cls)
+{
+   if (!v)
+      return false;
+   if (v->kind == AIR_VAL_PTR) {
+      if (v->ptr.is_image ||
+          (v->ptr.class != AIR_PTR_TEXTURE && v->ptr.class != AIR_PTR_SAMPLER))
+         return false;
+      *cls = v->ptr.class;
+      return true;
+   }
+   if (v->kind == AIR_VAL_PTR_SELECT) {
+      enum air_ptr_class a, b;
+      if (val_handle_class(v->elems[0], &a) && val_handle_class(v->elems[1], &b) && a == b) {
+         *cls = a;
+         return true;
+      }
+   }
+   return false;
+}
+
+/* the distinct handles V names, in the order a recursive walk meets them */
+static bool
+choice_collect_leaves(struct air_val *v, struct air_val **leaves, unsigned *n, unsigned most)
+{
+   if (v->kind == AIR_VAL_PTR) {
+      for (unsigned i = 0; i < *n; i++)
+         if (same_ptr(&leaves[i]->ptr, &v->ptr))
+            return true;
+      if (*n == most)
+         return false;
+      leaves[(*n)++] = v;
+      return true;
+   }
+   if (v->kind == AIR_VAL_PTR_SELECT)
+      return choice_collect_leaves(v->elems[0], leaves, n, most) &&
+             choice_collect_leaves(v->elems[1], leaves, n, most);
+   return false;
+}
+
+/* the leaf index of V among LEAVES, as a number made where the builder stands */
+static nir_def *
+choice_index_at(struct air_ctx *c, struct air_val *v, struct air_val **leaves, unsigned n)
+{
+   if (v->kind == AIR_VAL_PTR) {
+      for (unsigned i = 0; i < n; i++)
+         if (same_ptr(&leaves[i]->ptr, &v->ptr))
+            return nir_imm_int(&c->b, (int)i);
+      return NULL;
+   }
+   if (v->kind == AIR_VAL_PTR_SELECT) {
+      nir_def *a = choice_index_at(c, v->elems[0], leaves, n);
+      nir_def *b = a ? choice_index_at(c, v->elems[1], leaves, n) : NULL;
+      if (!b || !v->def || v->def->num_components != 1)
+         return NULL;
+      if (nir_src_is_const(nir_src_for_ssa(a)) && nir_src_is_const(nir_src_for_ssa(b)) &&
+          nir_src_as_uint(nir_src_for_ssa(a)) == nir_src_as_uint(nir_src_for_ssa(b)))
+         return a;
+      return nir_bcsel(&c->b, v->def, a, b);
+   }
+   return NULL;
+}
+
+/* the choice among LEAVES of a handle phi or call argument, made from the index WHICH */
+static struct air_val *
+handle_choice_from_index(struct air_ctx *c, struct air_val *v, nir_def *which,
+                         struct air_val **leaves_out, unsigned *n_out)
+{
+   struct air_val *leaves[CHOICE_PHI_LEAVES_MOST];
+   unsigned n = 0;
+
+   if (!choice_collect_leaves(v, leaves, &n, CHOICE_PHI_LEAVES_MOST) || n == 0)
+      return NULL;
+   if (leaves_out)
+      memcpy(leaves_out, leaves, n * sizeof(*leaves));
+   if (n_out)
+      *n_out = n;
+   if (n == 1)
+      return leaves[0];
+   struct air_val *res = leaves[n - 1];
+   for (int j = (int)n - 2; j >= 0; j--)
+      res = air_val_ptr_select(c, nir_ieq_imm(&c->b, which, (uint64_t)j), leaves[j], res);
+   return res;
+}
+
+struct choice_phi {
+   nir_def *which;
+   unsigned n;
+   struct air_val *leaves[CHOICE_PHI_LEAVES_MOST];
+};
+
+static bool
+resolve_pointer_phi_handles(struct air_ctx *c, const struct air_inst *in, const bool *live,
+                            const int *taken_succ, unsigned my_block)
+{
+   struct choice_phi *pp = rzalloc(c->mem_ctx, struct choice_phi);
+   struct air_val *leaves[CHOICE_PHI_LEAVES_MOST];
+   unsigned n = 0;
+   bool any = false;
+
+   for (unsigned k = 0; k < in->num_operands; k++) {
+      if (!in->targets[k] || !live[in->targets[k]->index])
+         continue;
+      int taken = taken_succ[in->targets[k]->index];
+      if (taken >= 0 && taken != (int)my_block)
+         continue;
+      if (undef_operand(in->operands[k]))
+         continue;
+      struct hash_entry *e = _mesa_hash_table_search(c->values, in->operands[k]);
+      struct air_val *v = e ? e->data : NULL;
+      if (!v || !val_is_pointerish(v))
+         return air_error(c, "instruction: a phi between texture or sampler handles whose "
+                             "operand over an edge is not resolved yet");
+      if (!choice_collect_leaves(v, leaves, &n, CHOICE_PHI_LEAVES_MOST)) {
+         if (n == CHOICE_PHI_LEAVES_MOST)
+            return air_error(c, "instruction: a phi between more than %u texture or sampler "
+                                "handles", CHOICE_PHI_LEAVES_MOST);
+         return air_error(c, "instruction: a phi between texture or sampler handles and "
+                             "something else");
+      }
+      any = true;
+   }
+   if (!any)
+      return air_error(c, "instruction: a phi of pointers with no reachable operand");
+   if (n == 1) {
+      air_set(c, &in->base, leaves[0]);
+      return true;
+   }
+   nir_builder entry = nir_builder_at(nir_before_impl(c->b.impl));
+   pp->which = nir_decl_reg(&entry, 1, 32, 0);
+   pp->n = n;
+   memcpy(pp->leaves, leaves, n * sizeof(*leaves));
+   if (!c->choice_phis)
+      c->choice_phis = _mesa_pointer_hash_table_create(c->mem_ctx);
+   _mesa_hash_table_insert(c->choice_phis, in, pp);
+   nir_def *which = nir_load_reg(&c->b, pp->which);
+   struct air_val *res = leaves[n - 1];
+   for (int j = (int)n - 2; j >= 0; j--)
+      res = air_val_ptr_select(c, nir_ieq_imm(&c->b, which, (uint64_t)j), leaves[j], res);
+   air_note(c, "a phi between %u texture or sampler handles: every one is bound and the "
+               "operation on the chosen one selects its result", n);
+   air_set(c, &in->base, res);
+   return true;
+}
+
 static bool
 resolve_pointer_phi(struct air_ctx *c, const struct air_inst *in, const bool *live,
                     const int *taken_succ, unsigned my_block)
 {
+   /* a phi whose every reachable operand is a texture or sampler handle (or a choice among them): resolved by
+    * leaf index, not by buffer place */
+   {
+      bool any = true;
+      enum air_ptr_class hcls = AIR_PTR_NONE;
+      for (unsigned k = 0; k < in->num_operands && any; k++) {
+         if (!in->targets[k] || !live[in->targets[k]->index])
+            continue;
+         int taken = taken_succ[in->targets[k]->index];
+         if (taken >= 0 && taken != (int)my_block)
+            continue;
+         if (undef_operand(in->operands[k]))
+            continue;
+         if (air_value_as_constant(in->operands[k])) {
+            any = false;
+            break;
+         }
+         struct hash_entry *e = _mesa_hash_table_search(c->values, in->operands[k]);
+         enum air_ptr_class vc;
+         if (!e || !e->data || !val_handle_class(e->data, &vc))
+            any = false;
+         else if (hcls == AIR_PTR_NONE)
+            hcls = vc;
+         else if (hcls != vc)
+            any = false;
+      }
+      if (any && hcls != AIR_PTR_NONE)
+         return resolve_pointer_phi_handles(c, in, live, taken_succ, my_block);
+   }
    struct air_val *first = NULL;
    bool carried = false;   /* an operand over a loop edge, or offsets same_ptr cannot equate */
    bool nullable = false;  /* an operand that is `null` */
@@ -7151,6 +7492,54 @@ agg_phi_store(struct air_ctx *c, const struct air_type *t, const struct air_val 
                           "not a value");
    nir_store_reg(&c->b, v->def, reg);
    return true;
+}
+
+/* Metal's dispatchThreads:threadsPerThreadgroup: runs ceil(threads / threadgroup) groups and
+ * masks off the threads of each axis' last group that lie past the requested grid: a kernel is
+ * entitled to write at its thread_position_in_grid without a bounds test, and the ones that do
+ * (MercuryPoster's VariableBlurrer and shippou passes write a texture or buffer at it) would
+ * otherwise run past their outputs in the rounded-up group.
+ *
+ * The Adreno runs every thread of every group it is given, so the guard is here: the entry
+ * block's body moves into a new block and the entry block tests the thread against the
+ * remainders compute.cpp packs, 10 bits an axis, into the driver params' work_dim word (zero
+ * when the grid divides, or for dispatchThreadgroups and indirect dispatches: every thread is
+ * active). A thread past the grid goes straight to the end block, executing nothing of the
+ * kernel. The register declarations stay in the entry block, where ir3 expects them.
+ */
+static void
+guard_compute_grid(struct air_ctx *c)
+{
+   nir_function_impl *impl = c->b.impl;
+   nir_block *entry = nir_start_block(impl);
+   nir_block *body = nir_block_create(c->nir);
+   body->cf_node.parent = &impl->cf_node;
+   exec_list_push_tail(&impl->body, &body->cf_node.node);
+
+   nir_instr *instr = nir_block_first_instr(entry);
+   while (instr) {
+      nir_instr *next = nir_instr_next(instr);
+      const bool decl = instr->type == nir_instr_type_intrinsic &&
+                        nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_decl_reg;
+      if (!decl)
+         nir_instr_move(nir_after_block(body), instr);
+      instr = next;
+   }
+
+   nir_builder b = nir_builder_at(nir_after_block(entry));
+   nir_def *word = nir_load_work_dim(&b);
+   nir_def *lid = nir_load_local_invocation_id(&b);
+   nir_def *wid = nir_load_workgroup_id(&b);
+   nir_def *nwg = nir_load_num_workgroups(&b);
+   nir_def *inactive = nir_imm_false(&b);
+   for (unsigned i = 0; i < 3; i++) {
+      nir_def *rem = nir_iand(&b, nir_ishr_imm(&b, word, 10 * i), nir_imm_int(&b, 0x3ff));
+      nir_def *last = nir_ieq(&b, nir_channel(&b, wid, i), nir_iadd_imm(&b, nir_channel(&b, nwg, i), -1));
+      nir_def *past = nir_uge(&b, nir_channel(&b, lid, i), rem);
+      nir_def *off = nir_iand(&b, nir_iand(&b, nir_ine(&b, rem, nir_imm_int(&b, 0)), last), past);
+      inactive = nir_ior(&b, inactive, off);
+   }
+   nir_goto_if(&b, impl->end_block, inactive, body);
 }
 
 static bool
@@ -7467,6 +7856,26 @@ translate_body(struct air_ctx *c)
          const struct air_inst *in = blk->insts[i];
          if (in->op != AIR_OP_PHI)
             continue;
+         struct hash_entry *ch = c->choice_phis ? _mesa_hash_table_search(c->choice_phis, in) : NULL;
+         if (ch) {
+            struct choice_phi *cp = ch->data;
+            for (unsigned k = 0; k < in->num_operands; k++) {
+               struct hash_entry *ce = _mesa_hash_table_search(c->phi_cursors, in->targets[k]);
+               if (!ce || undef_operand(in->operands[k]))
+                  continue;
+               struct hash_entry *oe = _mesa_hash_table_search(c->values, in->operands[k]);
+               nir_def *idx = NULL;
+               c->b.cursor = *(nir_cursor *)ce->data;
+               if (oe && oe->data)
+                  idx = choice_index_at(c, oe->data, cp->leaves, cp->n);
+               if (!idx)
+                  return air_error(c, "instruction: a phi between texture or sampler handles whose "
+                                      "operand over an edge names none of them");
+               nir_store_reg(&c->b, idx, cp->which);
+               *(nir_cursor *)ce->data = c->b.cursor;
+            }
+            continue;
+         }
          struct hash_entry *pe2 = c->ptr_phis ? _mesa_hash_table_search(c->ptr_phis, in) : NULL;
          if (pe2) {
             for (unsigned k = 0; k < in->num_operands; k++) {
@@ -7532,6 +7941,10 @@ translate_body(struct air_ctx *c)
          }
       }
    }
+   /* Only the entry point: a helper function runs on the threads its caller
+    * admitted, and returning early from it would leave its return value unset. */
+   if (c->nir->info.stage == MESA_SHADER_COMPUTE && c->b.impl->function->is_entrypoint)
+      guard_compute_grid(c);
    return true;
 }
 
@@ -7911,6 +8324,18 @@ write_constant(struct air_ctx *c, const struct air_type *t, const struct air_val
       return true;
    case AIR_CONST_INT:
    case AIR_CONST_FLOAT: {
+      if (t->kind == AIR_TYPE_VECTOR) {
+         /* a float vector splat: the scalar's bits in every lane */
+         const struct air_type *et = t->elem;
+         const unsigned eb = et->kind == AIR_TYPE_HALF || et->kind == AIR_TYPE_BFLOAT ? 2 :
+                             et->kind == AIR_TYPE_FLOAT ? 4 : et->kind == AIR_TYPE_DOUBLE ? 8 : 0;
+         const uint64_t stride = air_type_alloc_size(c->m, et);
+         if (k->ckind != AIR_CONST_FLOAT || eb == 0 || stride < eb || (uint64_t)t->count * stride > size)
+            return false;
+         for (unsigned i = 0; i < t->count; i++)
+            memcpy(dst + i * stride, &k->u, eb);
+         return true;
+      }
       const unsigned bytes = t->kind == AIR_TYPE_INT ? (t->bits + 7) / 8 : t->kind == AIR_TYPE_HALF || t->kind == AIR_TYPE_BFLOAT ? 2 :
                              t->kind == AIR_TYPE_FLOAT ? 4 : t->kind == AIR_TYPE_DOUBLE ? 8 : 0;
       if (bytes == 0 || bytes > 8)

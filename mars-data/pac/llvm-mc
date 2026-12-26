@@ -1,0 +1,83 @@
+#!/usr/bin/env python3
+# Minimal llvm-mc --disassemble shim for macOS without llvm-mc: builds a tiny
+# AArch64 ELF with the input words in .text and asks Xcode's llvm-objdump.
+import sys, os, re, struct, subprocess, tempfile
+
+OBJDUMP = '/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/llvm-objdump'
+if not os.path.exists(OBJDUMP):
+    OBJDUMP = 'llvm-objdump'
+
+def build_elf(words):
+    code = b''.join(struct.pack('<I', w) for w in words)
+    # sections: 0 null, 1 .text, 2 .shstrtab
+    shstr = b'\0.text\0.shstrtab\0'
+    ehsize, phentsize, shentsize = 64, 0, 64
+    off_text = 64
+    off_shstr = (off_text + len(code) + 7) & ~7
+    off_sh = (off_shstr + len(shstr) + 7) & ~7
+    ehdr = struct.pack('<16sHHIQQQIHHHHHH',
+        b'\x7fELF\x02\x01\x01' + b'\0'*9, 1, 183, 1, 0, 0, off_sh, 0, ehsize, 0, 0, shentsize, 3, 2)
+    sh = b''
+    # null
+    sh += struct.pack('<IIQQQQIIQQ', 0,0,0,0,0,0,0,0,0,0)
+    # .text: name 1, type PROGBITS 1, flags SHF_ALLOC|SHF_EXECINSTR=6, addr 0, offset off_text, size, link 0, info 0, align 4, entsize 0
+    sh += struct.pack('<IIQQQQIIQQ', 1, 1, 6, 0, off_text, len(code), 0, 0, 4, 0)
+    # .shstrtab: name 7, type STRTAB 3, flags 0
+    sh += struct.pack('<IIQQQQIIQQ', 7, 3, 0, 0, off_shstr, len(shstr), 0, 0, 1, 0)
+    out = bytearray(off_sh + len(sh))
+    out[:64] = ehdr
+    out[off_text:off_text + len(code)] = code
+    out[off_shstr:off_shstr + len(shstr)] = shstr
+    out[off_sh:] = sh
+    return bytes(out)
+
+def main():
+    args = sys.argv[1:]
+    mattr = '+v9.5a,+sve2,+sve2-aes,+sve2-sha3,+sve2-sm4,+sve2-bitperm,+sve2p1,+sme2p1,+sme-f64f64,+sme-i16i64,+sme-f16f16,+sme-lutv2,+bf16,+i8mm,+mops,+cssc,+sha3,+sm4,+fp16fml,+rcpc3,+lse128,+the,+d128,+gcs,+ite,+lut,+faminmax,+fp8,+jsconv,+complxnum,+rand,+mte,+ls64,+wfxt,+hbc,+flagm,+altnzcv,+pauth,+predres,+sb,+specrestrict,+ssbs,+tme'
+    i = 0
+    while i < len(args):
+        if args[i] == '-mattr=' + args[i].split('=',1)[-1] and args[i].startswith('-mattr='):
+            mattr = args[i].split('=',1)[1]; i += 1; continue
+        i += 1
+    words = []
+    for line in sys.stdin:
+        parts = line.split()
+        if len(parts) != 4: continue
+        b = [int(x, 16) for x in parts]
+        words.append(b[0] | (b[1] << 8) | (b[2] << 16) | (b[3] << 24))
+    if not words:
+        return 0
+    with tempfile.TemporaryDirectory() as td:
+        p = os.path.join(td, 'in.o')
+        open(p, 'wb').write(build_elf(words))
+        r = subprocess.run([OBJDUMP, '-D', '--triple=aarch64', '--mattr=' + mattr, '--no-show-raw-insn', p],
+                           capture_output=True, text=True)
+    # llvm-objdump output lines: "       0: nop" or "       4: <unknown>" / "\t.word"
+    mn = {}
+    in_text = False
+    for line in r.stdout.splitlines():
+        if line.startswith('Disassembly of section'):
+            in_text = line.strip().endswith('.text:')
+            continue
+        if not in_text:
+            continue
+        m = re.match(r'\s*([0-9a-f]+):\s+(\S+)\s*(.*)$', line)
+        if not m: continue
+        addr = int(m.group(1), 16)
+        op, ops = m.group(2), m.group(3).strip()
+        if op in ('<unknown>', '.word', '.inst', '.byte', '.short', '.long') or op.startswith('<'):
+            continue
+        mn[addr] = (op, ops)
+    # emit in llvm-mc format: tab mnemonic tab operands for valid lines; warnings for invalid
+    for i, w in enumerate(words):
+        addr = i * 4
+        if addr in mn:
+            op, ops = mn[addr]
+            print('\t%s\t%s' % (op, ops))
+        else:
+            print('<stdin>:%d:5: warning: invalid instruction encoding' % (i + 1), file=sys.stderr)
+            print('\t.word\t0x%x' % w)
+    return 0
+
+if __name__ == '__main__':
+    sys.exit(main())

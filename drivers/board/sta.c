@@ -33,10 +33,15 @@
 #include <mach/mach_types.h>
 #include <sys/errno.h>
 #include <sys/board/input.h>
+#include <sys/board/net.h>
 #include <sys/board/sta.h>
+#include <sys/sysctl.h>
 #include <sys/systm.h>
 
 #include "kernel.h"
+#include "log.h"
+#undef printf
+#define printf hakios_say
 
 #define HEARD_MOST      128
 #define CHANNELS_MOST   96
@@ -52,6 +57,7 @@ static bool sta_on;                             /* the radio's power, as last as
 
 /* what has been asked for and not begun */
 static bool asked_power, asked_power_on, asked_scan, asked_join, asked_leave;
+static unsigned asked_awdl;                     /* a dwell window on the social channels, 0: none */
 static struct hakios_sta_scan asked_scan_what;
 static struct hakios_sta_join asked_join_what;
 static bool asked_join_by_darwin;               /* ... asked for with hakios_sta_ask_join(), not by this file itself */
@@ -86,6 +92,69 @@ heard_one(const struct hakios_sta_bss *bss, __unused void *context)
 	}
 }
 
+/* awdl0 has something to advertise (or IPv6 frames waiting): dwell when the station is idle. */
+void
+hakios_sta_awdl_wake(void)
+{
+	lck_mtx_lock(&sta_lock);
+	if (sta_on && sta_ops != NULL && sta_ops->awdl_listen != NULL && !asked_awdl &&
+	    !asked_power && !asked_leave && !asked_join && !asked_scan) {
+		asked_awdl = 2437;
+		thread_wakeup((event_t)&sta_ops);
+	}
+	lck_mtx_unlock(&sta_lock);
+}
+
+/*
+ * Called by lx_awdl_listen() between dwells: true when a station request is waiting, the link is
+ * gone or the services went away -- the dwell loop then returns to the station thread, which
+ * handles the request first and comes back here afterwards.
+ */
+bool
+lx_os_awdl_yield(void)
+{
+	bool yield;
+
+	lck_mtx_lock(&sta_lock);
+	yield = sta_ops == NULL || !sta_on || !sta_joined || asked_power || asked_leave || asked_join || asked_scan ||
+	    rejoin_at != 0;
+	lck_mtx_unlock(&sta_lock);
+	return yield || !hakios_awdl_requested();
+}
+
+/* A diagnostic dwell uses the same firmware scan engine as a Wi-Fi scan.
+ * Queue it behind normal station requests and never evict a pending scan. */
+static int
+awdl_listen_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
+{
+	int frequency = 0, changed = 0;
+	int error = sysctl_io_number(req, 0, sizeof(frequency), &frequency, &changed);
+
+	if (error || !changed) {
+		return error;
+	}
+	if (frequency != 2437 && frequency != 5220 && frequency != 5745) {
+		return EINVAL;
+	}
+	lck_mtx_lock(&sta_lock);
+	if (!sta_on || sta_ops == NULL || sta_ops->awdl_listen == NULL) {
+		error = ENXIO;
+	} else if (asked_awdl || sta_calls || asked_power || asked_join || asked_leave || asked_scan) {
+		error = EBUSY;
+	} else {
+		asked_awdl = (unsigned)frequency;
+	}
+	lck_mtx_unlock(&sta_lock);
+	if (!error) {
+		thread_wakeup((event_t)&sta_ops);
+	}
+	return error;
+}
+
+SYSCTL_DECL(_kern_hakios);
+SYSCTL_PROC(_kern_hakios, OID_AUTO, wifi_awdl_listen, CTLTYPE_INT | CTLFLAG_WR | CTLFLAG_LOCKED,
+    NULL, 0, awdl_listen_sysctl, "I", "Listen once for AWDL sync frames on a social frequency (MHz)");
+
 /*
  * The standing network to be joined again (sta_lock held): after 2 s, three times, then after 30 s, as long as it
  * is the standing one and nobody asks for anything else.
@@ -108,14 +177,18 @@ sta_runs(__unused void *parameter, __unused wait_result_t result)
 {
 	static struct hakios_sta_scan scan;
 	static struct hakios_sta_join join;
+	uint64_t awdl_next = 0;                 /* when a dwell is asked for again (0: not) */
+	unsigned awdl_social = 2437;
 
 	for (;;) {
 		const struct hakios_sta_ops *ops;
 		bool power = false, power_on = false, leave = false, do_join = false, do_rejoin = false, do_scan = false;
+		bool do_awdl = false;
+		unsigned awdl_freq = 0;
 		int error = 0;
 
 		lck_mtx_lock(&sta_lock);
-		while (sta_ops == NULL || !(asked_power || asked_leave || asked_join || asked_scan)) {
+		while (sta_ops == NULL || !(asked_power || asked_leave || asked_join || asked_scan || asked_awdl)) {
 			if (rejoin_at != 0 && sta_ops != NULL && mach_absolute_time() >= rejoin_at) {
 				rejoin_at = 0;
 				if (standing.ssid_length != 0 && sta_on) {
@@ -123,6 +196,12 @@ sta_runs(__unused void *parameter, __unused wait_result_t result)
 					asked_join = rejoining = true;
 					asked_join_by_darwin = false;
 				}
+				continue;
+			}
+			if (awdl_next != 0 && sta_joined && sta_on && sta_ops != NULL && sta_ops->awdl_listen != NULL &&
+			    mach_absolute_time() >= awdl_next) {
+				awdl_next = 0;
+				asked_awdl = awdl_social;
 				continue;
 			}
 			if (sta_joined && quality_at != 0 && sta_ops != NULL && sta_ops->quality != NULL &&
@@ -137,6 +216,10 @@ sta_runs(__unused void *parameter, __unused wait_result_t result)
 				    (deadline == 0 || quality_at < deadline)) {
 					deadline = quality_at;
 				}
+				if (awdl_next != 0 && sta_joined && sta_on && sta_ops != NULL && sta_ops->awdl_listen != NULL &&
+				    (deadline == 0 || awdl_next < deadline)) {
+					deadline = awdl_next;
+				}
 				if (deadline != 0) {
 					lck_mtx_sleep_deadline(&sta_lock, LCK_SLEEP_DEFAULT, (event_t)&sta_ops, THREAD_UNINT, deadline);
 				} else {
@@ -144,7 +227,7 @@ sta_runs(__unused void *parameter, __unused wait_result_t result)
 				}
 			}
 		}
-		if (!(asked_power || asked_leave || asked_join || asked_scan)) {
+		if (!(asked_power || asked_leave || asked_join || asked_scan || asked_awdl)) {
 			/* nothing asked: the quality tick (the wait above ends so only with a station side that has quality()) */
 			bool changed;
 
@@ -167,6 +250,10 @@ sta_runs(__unused void *parameter, __unused wait_result_t result)
 		}
 		ops = sta_ops;
 		/* one thing at a time, in the order that makes sense when several wait */
+		if (asked_power || asked_leave || asked_join) {
+			asked_awdl = 0;
+			awdl_next = 0;
+		}
 		if (asked_power) {
 			power = true;
 			power_on = asked_power_on;
@@ -182,10 +269,14 @@ sta_runs(__unused void *parameter, __unused wait_result_t result)
 			join = asked_join_what;
 			bzero(&asked_join_what, sizeof(asked_join_what));
 			asked_join = false;
-		} else {
+		} else if (asked_scan) {
 			do_scan = true;
 			scan = asked_scan_what;
 			asked_scan = false;
+		} else {
+			do_awdl = true;
+			awdl_freq = asked_awdl;
+			asked_awdl = 0;
 		}
 		sta_calls = true;
 		lck_mtx_unlock(&sta_lock);
@@ -221,6 +312,9 @@ sta_runs(__unused void *parameter, __unused wait_result_t result)
 				asked_join_by_darwin = false;
 			}
 			lck_mtx_unlock(&sta_lock);
+			if (error == 0 && power_on) {
+				hakios_sta_awdl_wake();
+			}
 		} else if (leave) {
 			sta_joined = false;
 			ops->leave();
@@ -267,6 +361,9 @@ sta_runs(__unused void *parameter, __unused wait_result_t result)
 				hakios_wifi_tell("wifi: the network of the file was lost and is not joined again yet (%d): it is tried "
 				    "again later\n", error);
 			}
+			if (error == 0) {
+				hakios_sta_awdl_wake();
+			}
 		} else if (do_scan) {
 			error = ops->scan(&scan);
 			lck_mtx_lock(&sta_lock);
@@ -274,6 +371,20 @@ sta_runs(__unused void *parameter, __unused wait_result_t result)
 			lck_mtx_unlock(&sta_lock);
 			ops->heard(heard_one, NULL);
 			hakios_apple80211_event(HAKIOS_STA_SCAN_DONE, error);
+		} else if (do_awdl) {
+			awdl_next = 0;
+			if (ops->awdl_listen != NULL) {
+				error = ops->awdl_listen(awdl_freq);
+				if (error != 0) {
+					hakios_wifi_tell("wifi: AWDL listen %u MHz failed: %d\n", awdl_freq, error);
+				}
+				/* A service registration outlives the initial mDNS burst.
+				 * Return to en0 between discovery windows, even without TX. */
+				if ((error == 0 || error == EBUSY) && sta_joined && hakios_awdl_requested()) {
+					awdl_social = awdl_freq == 2437 ? 5745 : 2437;
+					clock_interval_to_deadline(192, NSEC_PER_MSEC, &awdl_next);
+				}
+			}
 		}
 
 		lck_mtx_lock(&sta_lock);
@@ -305,6 +416,7 @@ hakios_sta_attach(const struct hakios_sta_ops *ops)
 		 * not tried by the next either.
 		 */
 		asked_power = asked_scan = asked_join = asked_leave = false;
+		asked_awdl = 0;
 		bzero(&asked_join_what, sizeof(asked_join_what));
 		rejoin_at = 0;
 		rejoining = false;
@@ -381,7 +493,7 @@ hakios_sta_busy(void)
 	bool busy;
 
 	lck_mtx_lock(&sta_lock);
-	busy = sta_ops != NULL && (sta_calls || asked_power || asked_leave || asked_join || asked_scan);
+	busy = sta_ops != NULL && (sta_calls || asked_power || asked_leave || asked_join || asked_scan || asked_awdl);
 	lck_mtx_unlock(&sta_lock);
 	return busy;
 }
@@ -399,6 +511,7 @@ hakios_sta_ask_power(bool on)
 	asked_power_on = on;
 	if (!on) {
 		asked_scan = asked_join = asked_leave = false;
+		asked_awdl = 0;
 		rejoin_at = 0;
 	}
 	lck_mtx_unlock(&sta_lock);

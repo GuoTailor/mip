@@ -2694,6 +2694,13 @@ texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *
                return false;
          }
       } else {
+         /* Metal 1.0's sample call ends at the level: no minimum LOD (and no
+          * sparse flags) follows. A legacy non-struct result takes 0 there;
+          * the modern struct form still requires the minimum LOD operand.
+          */
+         const unsigned required = t.no_offset ? 2 : 4;
+         if (arg > in->num_operands || in->num_operands - arg < required)
+            return air_error(c, "intrinsic: incomplete sample arguments");
          if (!t.no_offset) {
             if (!tex_flag(c, in, arg, &has_offset))
                return false;
@@ -2705,7 +2712,10 @@ texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *
             return false;
          arg++;
          level = air_get_ssa(c, in->operands[arg++]);
-         min_lod = air_get_ssa(c, in->operands[arg++]);
+         if (arg < in->num_operands)
+            min_lod = air_get_ssa(c, in->operands[arg++]);
+         else if (in->base.type->kind != AIR_TYPE_STRUCT)
+            min_lod = nir_imm_float(&c->b, 0);
          if (!level || !min_lod)
             return false;
       }

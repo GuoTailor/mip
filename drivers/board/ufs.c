@@ -58,6 +58,7 @@
 
 #include "board.h"             /* storage { }: the one partition a write may reach */
 
+extern void hakios_tl(const char *format, ...) __printflike(1, 2);
 /* the page the loader publishes: the same layout as struct loader_block in xnuloader/loader.c */
 #define BLOCK_MAGIC        0x4b434f4c42574452ULL       /* "RDWBLOCK" */
 #define BLOCK_VERSION      3
@@ -82,7 +83,7 @@
 #define UFS_DARWIN_BLOCKS  (UFS_OWN ? hakios_board()->storage.blocks : 0)
 /*
  * The data volume of iOS (an APFS container, written by fs/apfs): darwin's blocks from UFS_VAR_FIRST to its
- * end, given out as /dev/ufs_darwin_var and /dev/rufs_darwin_var with ufs_write=1 -- past var_store's two slots
+ * end, given out as /dev/ufs_darwin_data and /dev/rufs_darwin_data with ufs_write=1 -- past var_store's two slots
  * (blocks 2097152..3145727), from 12 GiB: 8 GiB of a partition of 20. Its writes go through this kernel's own driver
  * into that window and nowhere else (ufshc_set_write_window), or, when that driver is not in, through the loader as
  * /dev/rufs_darwin's do.
@@ -172,6 +173,13 @@ struct loader_watch {
 	volatile uint32_t stage, detail;
 } __attribute__((aligned(128)));
 static volatile struct loader_watch *ufs_watch;
+/*
+ * loader_off=1 (the loader sets it when the kernel runs on the loader's own core, cpus=8 or a
+ * single core without bootcpu=): no loader loop is left on core 0 to answer the block mailbox
+ * (or USB), so nothing may be asked of it: the kernel's own UFS driver does all the reads and
+ * writes, and the units are identified from their own GPT instead of against the loader's reads.
+ */
+static bool ufs_loader_off;
 static uint8_t *ufs_buffer;             /* the loader's data buffer: filled by it for a read, here for a write */
 static uint32_t ufs_buffer_size, ufs_parts, ufs_seq;
 static volatile bool ufs_closing;      /* the run is ending: nothing more is asked of the loader */
@@ -380,6 +388,11 @@ ufs_request(uint32_t op, uint32_t part, uint64_t lba, uint64_t count, uint8_t *d
 	if (ufs_dead || ufs_closing) {
 		return EIO;
 	}
+	if (ufs_loader_off) {
+		/* no loader loop on core 0 this run: a request would never be answered */
+		ufs_mailbox_refused++;
+		return EIO;
+	}
 	if (op == BLOCK_OP_READ) {
 		if (part == ufs_last_part && lba == ufs_last_end) {
 			ufs_sequential++;
@@ -545,6 +558,10 @@ ufs_read_mailbox(uint32_t part, uint64_t offset, uint8_t *dst, uint64_t len)
 	static uint8_t *bounce;
 	int error = 0;
 
+	if (ufs_loader_off) {
+		ufs_mailbox_refused++;
+		return EIO;
+	}
 	if (bounce == NULL) {
 		bounce = kalloc_data(ufs_buffer_size, Z_WAITOK);
 		if (bounce == NULL) {
@@ -632,6 +649,10 @@ ufs_read(uint32_t part, uint64_t offset, uint8_t *dst, uint64_t len)
 		error = ufs_read_native(part, offset, dst, len);
 		if (error == 0) {
 			return 0;
+		}
+		if (ufs_loader_off) {
+			/* (no loader to fall back to: the error stands, and the path stays as it is) */
+			return error;
 		}
 		if (!ufs_write_busy) {
 			/* (with the list out for a write of ours, not broken: this read just goes the other way) */
@@ -758,7 +779,7 @@ static uint64_t ufs_var_loader_writes;          /* of the writes, those that wen
 static LCK_MTX_DECLARE(ufs_var_mtx, &ufs_lck_grp);      /* a block read, patched and written: one at a time */
 
 SYSCTL_QUAD(_kern_hakios, OID_AUTO, ufs_var_writes, CTLFLAG_RD | CTLFLAG_LOCKED, &ufs_var_writes,
-    "writes of the data volume (/dev/ufs_darwin_var)");
+    "writes of the data volume (/dev/ufs_darwin_data)");
 SYSCTL_QUAD(_kern_hakios, OID_AUTO, ufs_var_write_bytes, CTLFLAG_RD | CTLFLAG_LOCKED, &ufs_var_write_bytes,
     "bytes written into the data volume");
 SYSCTL_QUAD(_kern_hakios, OID_AUTO, ufs_var_reads, CTLFLAG_RD | CTLFLAG_LOCKED, &ufs_var_reads,
@@ -1552,6 +1573,87 @@ hakios_ufs_read_partition(const char *name, uint64_t offset, uint8_t *dst, uint6
  * is the same as block 1 of that LUN read here; no other LUN is read. The loader's reads are made
  * first, with UEFI's list in; then this kernel's list goes in (with its proof) and stays in.
  */
+/*
+ * With no loader loop to read through (loader_off=1), a unit is identified by its own GPT: the
+ * header's signature and CRC, the partition entry array's CRC, and every partition the loader's
+ * table lists on this unit (ordinary GPT partitions) found in the entry array with the same
+ * name, first block and length. `hdr` is 4096 bytes, `entries` room for the entry array (64 KB).
+ */
+static bool
+ufs_native_gpt_ok(uint8_t lun, uint32_t unit, uint8_t *hdr, uint8_t *entries, size_t entries_room)
+{
+	uint64_t entries_lba, table;
+	uint32_t header_size, count, esize, want, got;
+
+	if (ufshc_read(lun, 4096, hdr, 4096) != 0 || memcmp(hdr, "EFI PART", 8) != 0) {
+		return false;
+	}
+	header_size = *(uint32_t *)(hdr + 12);
+	entries_lba = *(uint64_t *)(hdr + 72);
+	count = *(uint32_t *)(hdr + 80);
+	esize = *(uint32_t *)(hdr + 84);
+	table = (uint64_t)count * esize;
+	if (header_size < 92 || header_size > 4096 || count == 0 || count > 4096 || esize < 128 || esize > 1024 ||
+	    table > entries_room) {
+		return false;
+	}
+	want = *(uint32_t *)(hdr + 16);
+	*(uint32_t *)(hdr + 16) = 0;
+	got = crc32(0, hdr, header_size);
+	*(uint32_t *)(hdr + 16) = want;
+	if (got != want) {
+		return false;
+	}
+	if (ufshc_read(lun, entries_lba * 4096, entries, (uint32_t)table) != 0) {
+		return false;
+	}
+	if (crc32(0, entries, (uint32_t)table) != *(uint32_t *)(hdr + 88)) {
+		return false;
+	}
+	for (uint32_t i = 0; i < ufs_parts; i++) {
+		const volatile struct loader_block_part *p = &ufs_page->part[i];
+		bool found = false;
+
+		if (p->flags != 0 || p->unit != unit || p->block_size != 4096) {
+			continue;               /* units, the DSU image and raw-GPT slices are not entries of this GPT */
+		}
+		for (uint32_t j = 0; j < count && !found; j++) {
+			uint8_t *e = entries + (uint64_t)j * esize;
+			uint64_t first, last;
+			char name[37];
+			int k;
+
+			if (memcmp(e, "\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0", 16) == 0) {
+				continue;
+			}
+			first = *(uint64_t *)(e + 32);
+			last = *(uint64_t *)(e + 40);
+			if (first != p->start_lba || last != p->start_lba + p->blocks - 1) {
+				continue;
+			}
+			for (k = 0; k < 36; k++) {
+				uint16_t ch = *(uint16_t *)(e + 56 + k * 2);
+
+				if (ch == 0) {
+					break;
+				}
+				if (ch > 0x7f) {
+					break;
+				}
+				name[k] = (char)ch;
+			}
+			name[k < 36 ? k : 36] = 0;
+			if (k <= 36 && strncmp(name, (const char *)p->name, sizeof(p->name)) == 0) {
+				found = true;
+			}
+		}
+		if (!found) {
+			return false;
+		}
+	}
+	return true;
+}
+
 static bool
 ufs_native_map(bool all_units)
 {
@@ -1569,8 +1671,13 @@ ufs_native_map(bool all_units)
 		if (!all_units && (darwin == BLOCK_MAX_PARTS || ufs_page->part[darwin].unit != e->unit)) {
 			continue;
 		}
-		if (e->block_size != 4096 || ufs_read_mailbox(i, 4096, theirs + n * 4096, 4096) != 0 ||
-		    memcmp(theirs + n * 4096, "EFI PART", 8) != 0) {
+		if (e->block_size != 4096) {
+			printf("ufs: native: %s: no GPT header to know it by (block size %u)\n", e->name, e->block_size);
+			good = false;
+			break;
+		}
+		if (!ufs_loader_off && (ufs_read_mailbox(i, 4096, theirs + n * 4096, 4096) != 0 ||
+		    memcmp(theirs + n * 4096, "EFI PART", 8) != 0)) {
 			printf("ufs: native: %s: no GPT header to know it by (block size %u)\n", e->name, e->block_size);
 			good = false;
 			break;
@@ -1590,7 +1697,14 @@ ufs_native_map(bool all_units)
 	for (uint32_t k = 0; good && k < n; k++) {
 		volatile struct loader_block_part *e = &ufs_page->part[units[k]];
 
-		if (ufshc_read((uint8_t)e->unit, 4096, mine, 4096) != 0 || memcmp(mine, theirs + k * 4096, 4096) != 0) {
+		if (ufs_loader_off) {
+			if (!ufs_native_gpt_ok((uint8_t)e->unit, e->unit, mine, theirs, BLOCK_MAX_UNITS * 4096)) {
+				printf("ufs: native: %s: LUN %u's GPT is not the one the loader's table describes\n", e->name, e->unit);
+				good = false;
+			} else {
+				printf("ufs: native: %s is LUN %u: its GPT header and entries are its own\n", e->name, e->unit);
+			}
+		} else if (ufshc_read((uint8_t)e->unit, 4096, mine, 4096) != 0 || memcmp(mine, theirs + k * 4096, 4096) != 0) {
 			printf("ufs: native: %s: LUN %u's block 1 is NOT what the loader reads as its block 1\n", e->name, e->unit);
 			good = false;
 		} else {
@@ -2034,6 +2148,16 @@ hakios_ufs_init(void)
 	    ((buffer_pa & (UFS_PAGE - 1)) + ufs_buffer_size + UFS_PAGE - 1) & ~(UFS_PAGE - 1), VM_WIMG_DEFAULT) +
 	    (buffer_pa & (UFS_PAGE - 1)));
 	ufs_seq = ufs_page->answer.answered;      /* a loader that served an earlier kernel counts on from there */
+	{
+		uint32_t off = 0;
+
+		PE_parse_boot_argn("loader_off", &off, sizeof(off));
+		ufs_loader_off = off != 0;
+		if (ufs_loader_off) {
+			printf("ufs: the kernel runs on the loader's core (loader_off=1): the loader's block mailbox is not used, "
+			    "this kernel's own driver reads and writes the storage\n");
+		}
+	}
 	ufs_watch_start();
 
 	ufs_bmajor = bdevsw_add(-1, &ufs_bdevsw);
@@ -2182,15 +2306,15 @@ hakios_ufs_init(void)
 	}
 
 	/*
-	 * The data volume, with ufs_write=1: /dev/ufs_darwin_var and /dev/rufs_darwin_var, darwin from UFS_VAR_FIRST
+	 * The data volume, with ufs_write=1: /dev/ufs_darwin_data and /dev/rufs_darwin_data, darwin from UFS_VAR_FIRST
 	 * on. Its writes through this kernel's own driver into that window alone (ufs_var_native=0: through the
 	 * loader), when the driver is in and knows darwin's unit.
 	 */
 	if (ufs_write_part >= 0) {
 		uint32_t native = 1;
 
-		(void)devfs_make_node(makedev(ufs_bmajor, UFS_VAR_MINOR), DEVFS_BLOCK, UID_ROOT, GID_OPERATOR, 0640, "ufs_darwin_var");
-		(void)devfs_make_node(makedev(ufs_cmajor, UFS_VAR_MINOR), DEVFS_CHAR, UID_ROOT, GID_OPERATOR, 0640, "rufs_darwin_var");
+		(void)devfs_make_node(makedev(ufs_bmajor, UFS_VAR_MINOR), DEVFS_BLOCK, UID_ROOT, GID_OPERATOR, 0640, "ufs_darwin_data");
+		(void)devfs_make_node(makedev(ufs_cmajor, UFS_VAR_MINOR), DEVFS_CHAR, UID_ROOT, GID_OPERATOR, 0640, "rufs_darwin_data");
 		PE_parse_boot_argn("ufs_var_native", &native, sizeof(native));
 		if (native != 0 && ufs_native_on && ufs_lun[ufs_write_part] != 0xff && ufs_lun_offset[ufs_write_part] % 4096 == 0) {
 			uint64_t first = ufs_lun_offset[ufs_write_part] / 4096;
@@ -2200,7 +2324,10 @@ hakios_ufs_init(void)
 			ufs_var_native = ufshc_set_write_window(ufs_var_lun, ufs_var_lba,
 			    first + ufs_page->part[ufs_write_part].blocks) == 0;
 		}
-		printf("ufs: /dev/ufs_darwin_var: the data volume, darwin's blocks %llu..%llu (%llu MB), written %s\n",
+		printf("ufs: /dev/ufs_darwin_data: the data volume, darwin's blocks %llu..%llu (%llu MB), written %s\n",
+		    UFS_VAR_FIRST, (uint64_t)ufs_page->part[ufs_write_part].blocks - 1, ufs_var_bytes() >> 20,
+		    ufs_var_native ? "by this kernel's own driver, into that window only" : "through the loader");
+		hakios_tl("ufs: data volume /dev/ufs_darwin_data, blocks %llu..%llu (%llu MB), written %s\n",
 		    UFS_VAR_FIRST, (uint64_t)ufs_page->part[ufs_write_part].blocks - 1, ufs_var_bytes() >> 20,
 		    ufs_var_native ? "by this kernel's own driver, into that window only" : "through the loader");
 	}

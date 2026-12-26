@@ -515,6 +515,18 @@ arcturus_engine_buffer* arcturus_engine_buffer_new_unzeroed(arcturus_engine_devi
     return bufferNewImpl(d, length, false);
 }
 
+arcturus_engine_buffer* arcturus_engine_buffer_new_host(arcturus_engine_device* d, void* address, uint64_t length) {
+    std::string why;
+    auto b = newHostBuffer(*d->gpu, address, length ? length : 1, &why);
+    if (b == nullptr) {
+        failed(why);
+        return nullptr;
+    }
+    auto* r = new arcturus_engine_buffer;
+    r->buffer = std::move(b);
+    return r;
+}
+
 void arcturus_engine_buffer_free(arcturus_engine_buffer* b) { delete b; }
 void* arcturus_engine_buffer_contents(arcturus_engine_buffer* b) { return b->buffer->contents(); }
 uint64_t arcturus_engine_buffer_length(arcturus_engine_buffer* b) { return b->buffer->length(); }
@@ -1078,6 +1090,15 @@ int arcturus_engine_cb_pass_time(arcturus_engine_cb* cb, unsigned i, unsigned* k
     return int(t.size());
 }
 
+int arcturus_engine_cb_pass_at(arcturus_engine_cb* cb, unsigned i, double* startUs, double* endUs) {
+    syncOne(cb);
+    const std::vector<CommandBuffer::PassTime> t = cb->cb->passTimes();
+    if (i >= t.size()) return i == 0 ? 0 : -1;
+    if (startUs) *startUs = t[i].atUs;
+    if (endUs) *endUs = t[i].atUs + t[i].us;
+    return int(t.size());
+}
+
 void arcturus_engine_cb_counts(arcturus_engine_cb* cb, unsigned* passes, unsigned* draws, unsigned* dispatches, unsigned* copies, unsigned* clears) {
     syncOne(cb);
     const CommandBuffer::Counts& c = cb->cb->counts();
@@ -1120,6 +1141,11 @@ void arcturus_engine_cb_set_gmem_max_tiles(arcturus_engine_cb* cb, unsigned tile
 void arcturus_engine_cb_set_gmem_binning(arcturus_engine_cb* cb, int on) {
     if (deferring(cb)) return cb->deferrer->post(cb->pending, [cb, on] { cb->cb->setGmemBinning(on != 0); });
     cb->cb->setGmemBinning(on != 0);
+}
+
+void arcturus_engine_cb_set_tile_wfi(arcturus_engine_cb* cb, int on) {
+    if (deferring(cb)) return cb->deferrer->post(cb->pending, [cb, on] { cb->cb->setTileWfi(on != 0); });
+    cb->cb->setTileWfi(on != 0);
 }
 
 void arcturus_engine_cb_set_null_fs_textures(arcturus_engine_cb* cb, int on) {
@@ -1222,8 +1248,11 @@ namespace {
 // the GPU is done with it
 int dispatchWith(arcturus_engine_cb* cb, arcturus_engine_kernel* k, arcturus_engine_buffer* const* buffers, const uint64_t* offsets, unsigned count,
                  arcturus_engine_texture* const* textures, unsigned textureCount, arcturus_engine_sampler* const* samplers, unsigned samplerCount,
-                 const std::function<bool(const Bindings&)>& dispatch) {
+                 const std::function<bool(const Bindings&)>& dispatch, const unsigned* grid = nullptr) {
     Bindings b;
+    if (grid != nullptr) {
+        for (int i = 0; i < 3; i++) b.grid[i] = grid[i];
+    }
     b.buffers.resize(count);
     for (unsigned i = 0; i < count; i++) {
         if (buffers[i] != nullptr) {
@@ -1305,6 +1334,17 @@ int arcturus_engine_cb_dispatch2(arcturus_engine_cb* cb, arcturus_engine_kernel*
     const uint32_t g[3] = {groups[0], groups[1], groups[2]}, t[3] = {threads[0], threads[1], threads[2]};
     return dispatchWith(cb, k, buffers, offsets, count, textures, textureCount, samplers, samplerCount,
                         [&](const Bindings& b) { return cb->cb->dispatch(k->kernel->kernel, g, t, b); });
+}
+
+int arcturus_engine_cb_dispatch_grid(arcturus_engine_cb* cb, arcturus_engine_kernel* k, const unsigned groups[3], const unsigned grid[3],
+                                     const unsigned threads[3], arcturus_engine_buffer* const* buffers, const uint64_t* offsets, unsigned count,
+                                     arcturus_engine_texture* const* textures, unsigned textureCount,
+                                     arcturus_engine_sampler* const* samplers, unsigned samplerCount) {
+    syncAll(cb);
+    const uint32_t g[3] = {groups[0], groups[1], groups[2]}, t[3] = {threads[0], threads[1], threads[2]};
+    const unsigned r[3] = {grid[0], grid[1], grid[2]};
+    return dispatchWith(cb, k, buffers, offsets, count, textures, textureCount, samplers, samplerCount,
+                        [&](const Bindings& b) { return cb->cb->dispatch(k->kernel->kernel, g, t, b); }, r);
 }
 
 int arcturus_engine_cb_dispatch_indirect(arcturus_engine_cb* cb, arcturus_engine_kernel* k, arcturus_engine_buffer* args, uint64_t argsOffset, const unsigned threads[3],

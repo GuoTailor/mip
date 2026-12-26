@@ -33,6 +33,7 @@ The whole root is 7.9 GB and the kernel on the phone has about 4 GB of RAM for e
     for all languages: they are how CoreFoundation knows which languages a bundle has, and
     without them every string comes out as its key.
 """
+import os
 import re
 import stat
 import sys
@@ -74,6 +75,10 @@ MAX_ASSET_CATALOG = 4 << 20
 MAX_FONT = 25 << 20
 TRIMMED_FONTS = ('System/Library/Fonts/CoreAddition/AppleColorEmoji-160px.ttc',
                  'System/Library/Fonts/LanguageSupport/PingFang.ttc')
+# HAKIOS_ALL_FONTS=1: keep every font whatever its size. The flash image has room for the three big faces the
+# RAM image leaves out (AppleSDGothicNeo.ttc Korean 43 MB, HiraginoKakuGothic.ttc Japanese 41 MB,
+# DecoTypeNastaleeqUrdu.ttc Urdu 33 MB); without them the language list of Settings drew those names as boxes.
+ALL_FONTS = bool(os.environ.get('HAKIOS_ALL_FONTS'))
 # string tables hold every language; the biggest (Shortcuts' actions, Home) are 5-12 MB
 MAX_STRING_TABLE = 16 << 20
 # applications waiting here to be installed by the first boot go to /Applications instead
@@ -105,7 +110,11 @@ BIG_PROGRAM = 10 << 20           # daemons bigger than this (locationd, lskdd, .
 AUDIO = ('Library/Audio/Plug-Ins/', 'Library/Audio/Tunings/',
          'System/Library/Audio/UISounds/', 'System/Library/Audio/Plug-Ins/HAL/AirPlayHalogen.driver/')
 SKIP_AUDIO = ('System/Library/Audio/UISounds/nano/',)
-KEEP_LANG = ('en', 'Base', 'English', 'en_US', 'en_GB')
+# The localizations a bundle advertises: English and Chinese (zh-Hans/zh-Hant map to the zh_CN/zh_HK/
+# zh_TW/zh-Hans/zh-Hant .lproj folders iOS ships). Their strings live in the full .loctable tables the
+# flash image keeps; the .lproj directories (mostly empty, some with legacy .strings) are what
+# CoreFoundation reads to decide a bundle supports the language Settings picked.
+KEEP_LANG = ('en', 'Base', 'English', 'en_US', 'en_GB', 'zh_CN', 'zh_HK', 'zh_TW', 'zh-Hans', 'zh-Hant')
 
 
 def entries(listing):
@@ -153,7 +162,7 @@ def wanted_file(path, size):
     if path.startswith(SKIP_PREFIX):
         return False
     if path.startswith('System/Library/Fonts/'):
-        return size <= MAX_FONT or path in TRIMMED_FONTS
+        return ALL_FONTS or size <= MAX_FONT or path in TRIMMED_FONTS
     if path.startswith(ALL_PICTURES) and path.lower().endswith('.png'):
         return True
     if path.startswith(('usr/libexec/', 'usr/sbin/')):

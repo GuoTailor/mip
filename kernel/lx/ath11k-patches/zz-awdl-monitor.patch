@@ -1,0 +1,313 @@
+--- a/dp.c
++++ b/dp.c
+@@ -846,9 +846,14 @@
+ 			int id = i * ab->hw_params.num_rxdma_per_pdev + j;
+ 
+ 			if (ab->hw_params.ring_mask->rxdma2host[grp_id] & BIT(id)) {
+-				work_done = ath11k_dp_process_rxdma_err(ab, id, budget);
+-				budget -= work_done;
+-				tot_work_done += work_done;
++				struct ath11k *awdl_ar = ath11k_ab_to_ar(ab, id);
++
++				if (!test_bit(ATH11K_FLAG_MONITOR_STARTED, &awdl_ar->monitor_flags) &&
++				    !test_bit(ATH11K_FLAG_MONITOR_VDEV_CREATED, &awdl_ar->monitor_flags)) {
++					work_done = ath11k_dp_process_rxdma_err(ab, id, budget);
++					budget -= work_done;
++					tot_work_done += work_done;
++				}
+ 			}
+ 
+ 			if (budget <= 0)
+--- a/dp_rx.c
++++ b/dp_rx.c
+@@ -19,6 +19,20 @@
+ #include "dp_tx.h"
+ #include "peer.h"
+ 
++void lx_awdl_receive(struct ieee80211_hw *hw, const uint8_t *frame, unsigned length,
++		     unsigned frequency, int signal, bool monitor);
++
++static unsigned int lx_awdl_chan_freq(u16 chan)
++{
++	if (chan >= 1 && chan <= 13)
++		return 2407 + chan * 5;
++	if (chan == 14)
++		return 2484;
++	if (chan >= 36 && chan <= 177)
++		return 5000 + chan * 5;
++	return 0;
++}
++
+ #define ATH11K_DP_RX_FRAGMENT_TIMEOUT_MS (2 * HZ)
+ 
+ static inline
+@@ -4815,7 +4829,10 @@
+ 						msdu = NULL;
+ 						goto next_msdu;
+ 					}
+-					return rx_bufs_used;
++					if (ar->ab->hw_params.rxdma1_enable ||
++					    (!test_bit(ATH11K_FLAG_MONITOR_STARTED, &ar->monitor_flags) &&
++					     !test_bit(ATH11K_FLAG_MONITOR_VDEV_CREATED, &ar->monitor_flags)))
++						return rx_bufs_used;
+ 				}
+ 				pmon->mon_last_linkdesc_paddr = paddr;
+ 				is_first_msdu = false;
+@@ -5082,6 +5099,18 @@
+ 	if (!mon_skb)
+ 		goto mon_deliver_fail;
+ 
++	if (!mon_skb->next) {
++		unsigned int freq = lx_awdl_chan_freq(ppduinfo->chan_num);
++
++		if (!freq)
++			freq = rxs->freq;
++		if (!fcs_err)
++			lx_awdl_receive(ar->hw, mon_skb->data, mon_skb->len, freq,
++					(s8)ppduinfo->rssi_comb, true);
++		dev_kfree_skb_any(mon_skb);
++		return 0;
++	}
++
+ 	header = mon_skb;
+ 
+ 	rxs->flag = 0;
+@@ -5192,13 +5221,19 @@
+ 		}
+ 
+ 		if (ppdu_id != pmon->mon_ppdu_info.ppdu_id) {
+-			pmon->mon_ppdu_status = DP_PPDU_STATUS_START;
+-			ath11k_dbg(ar->ab, ATH11K_DBG_DATA,
+-				   "dest_rx: new ppdu_id %x != status ppdu_id %x dest_mon_not_reaped = %u dest_mon_stuck = %u\n",
+-				   ppdu_id, pmon->mon_ppdu_info.ppdu_id,
+-				   rx_mon_stats->dest_mon_not_reaped,
+-				   rx_mon_stats->dest_mon_stuck);
+-			break;
++			if (!ar->ab->hw_params.rxdma1_enable &&
++			    (test_bit(ATH11K_FLAG_MONITOR_STARTED, &ar->monitor_flags) ||
++			     test_bit(ATH11K_FLAG_MONITOR_VDEV_CREATED, &ar->monitor_flags))) {
++				pmon->mon_ppdu_info.ppdu_id = ppdu_id;
++			} else {
++				pmon->mon_ppdu_status = DP_PPDU_STATUS_START;
++				ath11k_dbg(ar->ab, ATH11K_DBG_DATA,
++					   "dest_rx: new ppdu_id %x != status ppdu_id %x dest_mon_not_reaped = %u dest_mon_stuck = %u\n",
++					   ppdu_id, pmon->mon_ppdu_info.ppdu_id,
++					   rx_mon_stats->dest_mon_not_reaped,
++					   rx_mon_stats->dest_mon_stuck);
++				break;
++			}
+ 		}
+ 		if (head_msdu && tail_msdu) {
+ 			ath11k_dp_rx_mon_deliver(ar, dp->mac_id, head_msdu,
+@@ -5232,6 +5267,28 @@
+ 	}
+ }
+ 
++void lx_ath11k_awdl_monitor_drain(struct ath11k *ar)
++{
++	struct ath11k_base *ab = ar->ab;
++	struct ath11k_pdev_dp *dp = &ar->dp;
++	int i, j;
++
++	if (ab->hw_params.rxdma1_enable)
++		return;
++	for (i = 0; i < ab->hw_params.num_rxdma_per_pdev; i++) {
++		struct hal_srng *srng;
++
++		if (!dp->rxdma_err_dst_ring[i].vaddr)
++			continue;
++		srng = &ab->hal.srng_list[dp->rxdma_err_dst_ring[i].ring_id];
++		for (j = 0; j < 64; j++) {
++			if (!ath11k_hal_srng_dst_peek(ab, srng))
++				break;
++			ath11k_dp_rx_mon_dest_process(ar, i, DP_MON_SERVICE_BUDGET, NULL);
++		}
++	}
++}
++
+ int ath11k_dp_rx_process_mon_status(struct ath11k_base *ab, int mac_id,
+ 				    struct napi_struct *napi, int budget)
+ {
+--- a/dp_tx.c
++++ b/dp_tx.c
+@@ -1190,6 +1190,7 @@
+ 	struct ath11k_pdev_dp *dp = &ar->dp;
+ 	struct ath11k_base *ab = ar->ab;
+ 	struct htt_rx_ring_tlv_filter tlv_filter = {};
++	struct htt_rx_ring_tlv_filter buf_filter = {};
+ 	int ret = 0, ring_id = 0, i;
+ 
+ 	if (ab->hw_params.full_monitor_mode) {
+@@ -1206,16 +1207,20 @@
+ 	if (!reset) {
+ 		tlv_filter.rx_filter = HTT_RX_MON_FILTER_TLV_FLAGS_MON_BUF_RING;
+ 		tlv_filter.pkt_filter_flags0 =
+-					HTT_RX_MON_FP_MGMT_FILTER_FLAGS0 |
+-					HTT_RX_MON_MO_MGMT_FILTER_FLAGS0;
++					HTT_RX_FP_MGMT_FILTER_FLAGS0 |
++					HTT_RX_MD_MGMT_FILTER_FLAGS0 |
++					HTT_RX_MO_MGMT_FILTER_FLAGS0;
+ 		tlv_filter.pkt_filter_flags1 =
+-					HTT_RX_MON_FP_MGMT_FILTER_FLAGS1 |
+-					HTT_RX_MON_MO_MGMT_FILTER_FLAGS1;
++					HTT_RX_FP_MGMT_FILTER_FLAGS1 |
++					HTT_RX_MD_MGMT_FILTER_FLAGS1 |
++					HTT_RX_MO_MGMT_FILTER_FLAGS1;
+ 		tlv_filter.pkt_filter_flags2 =
+ 					HTT_RX_MON_FP_CTRL_FILTER_FLASG2 |
++					HTT_RX_MD_CTRL_FILTER_FLASG2 |
+ 					HTT_RX_MON_MO_CTRL_FILTER_FLASG2;
+ 		tlv_filter.pkt_filter_flags3 =
+ 					HTT_RX_MON_FP_CTRL_FILTER_FLASG3 |
++					HTT_RX_MD_CTRL_FILTER_FLASG3 |
+ 					HTT_RX_MON_MO_CTRL_FILTER_FLASG3 |
+ 					HTT_RX_MON_FP_DATA_FILTER_FLASG3 |
+ 					HTT_RX_MON_MO_DATA_FILTER_FLASG3;
+@@ -1226,15 +1231,40 @@
+ 						       HAL_RXDMA_MONITOR_BUF,
+ 						       DP_RXDMA_REFILL_RING_SIZE,
+ 						       &tlv_filter);
+-	} else if (!reset) {
+-		/* set in monitor mode only */
++	} else {
++		/* The RXDMA host buffer ring carries both station traffic and
++		 * monitor frames. Keep the complete WCN6855 RX descriptor
++		 * subscription and the station data filters in place; during a
++		 * dwell add the management types AWDL needs. */
++		buf_filter.rx_filter = HTT_RX_MON_FILTER_TLV_FLAGS_MON_BUF_RING;
++		buf_filter.pkt_filter_flags2 =
++				HTT_RX_FP_CTRL_PKT_FILTER_TLV_FLAGS2_BAR;
++		buf_filter.pkt_filter_flags3 =
++				HTT_RX_FP_DATA_PKT_FILTER_TLV_FLASG3_MCAST |
++				HTT_RX_FP_DATA_PKT_FILTER_TLV_FLASG3_UCAST |
++				HTT_RX_FP_DATA_PKT_FILTER_TLV_FLASG3_NULL_DATA;
++		if (!reset) {
++			buf_filter.pkt_filter_flags0 =
++				HTT_RX_FP_MGMT_PKT_FILTER_TLV_FLAGS0_BEACON |
++				HTT_RX_MD_MGMT_PKT_FILTER_TLV_FLAGS0_BEACON |
++				HTT_RX_MO_MGMT_PKT_FILTER_TLV_FLAGS0_BEACON;
++			buf_filter.pkt_filter_flags1 =
++				HTT_RX_FP_MGMT_PKT_FILTER_TLV_FLAGS1_ACTION |
++				HTT_RX_FP_MGMT_PKT_FILTER_TLV_FLAGS1_ACTION_NOACK |
++				HTT_RX_MD_MGMT_PKT_FILTER_TLV_FLAGS1_ACTION |
++				HTT_RX_MD_MGMT_PKT_FILTER_TLV_FLAGS1_ACTION_NOACK |
++				HTT_RX_MO_MGMT_PKT_FILTER_TLV_FLAGS1_ACTION |
++				HTT_RX_MO_MGMT_PKT_FILTER_TLV_FLAGS1_ACTION_NOACK;
++		}
+ 		for (i = 0; i < ab->hw_params.num_rxdma_per_pdev; i++) {
+ 			ring_id = dp->rx_mac_buf_ring[i].ring_id;
+ 			ret = ath11k_dp_tx_htt_rx_filter_setup(ar->ab, ring_id,
+ 							       dp->mac_id + i,
+ 							       HAL_RXDMA_BUF,
+-							       1024,
+-							       &tlv_filter);
++							       DP_RX_BUFFER_SIZE,
++							       &buf_filter);
++			if (ret)
++				break;
+ 		}
+ 	}
+ 
+@@ -1258,6 +1288,8 @@
+ 						       HAL_RXDMA_MONITOR_STATUS,
+ 						       DP_RXDMA_REFILL_RING_SIZE,
+ 						       &tlv_filter);
++		if (ret)
++			break;
+ 	}
+ 
+ 	if (!ar->ab->hw_params.rxdma1_enable)
+--- a/mac.c
++++ b/mac.c
+@@ -919,8 +919,8 @@
+ 	*def = &conf->def;
+ }
+ 
+-static int ath11k_mac_monitor_vdev_start(struct ath11k *ar, int vdev_id,
+-					 struct cfg80211_chan_def *chandef)
++static int ath11k_mac_monitor_vdev_start_prepare(struct ath11k *ar, int vdev_id,
++							 struct cfg80211_chan_def *chandef)
+ {
+ 	struct ieee80211_channel *channel;
+ 	struct wmi_vdev_start_req_arg arg = {};
+@@ -965,6 +965,20 @@
+ 		return ret;
+ 	}
+ 
++	return 0;
++}
++
++static int ath11k_mac_monitor_vdev_start(struct ath11k *ar, int vdev_id,
++					 struct cfg80211_chan_def *chandef)
++{
++	int ret;
++
++	lockdep_assert_held(&ar->conf_mutex);
++
++	ret = ath11k_mac_monitor_vdev_start_prepare(ar, vdev_id, chandef);
++	if (ret)
++		return ret;
++
+ 	ret = ath11k_wmi_vdev_up(ar, vdev_id, 0, ar->mac_addr, NULL, 0, 0);
+ 	if (ret) {
+ 		ath11k_warn(ar->ab, "failed to put up monitor vdev %i: %d\n",
+@@ -6526,6 +6540,59 @@
+ 	return atomic_read(&ar->num_pending_mgmt_tx);
+ }
+ 
++/* AWDL monitor mode: WCN6855 scan-promiscuous ROC delivers foreign-BSSID
++ * management frames through the RXDMA rings. Reconfigure only the station's
++ * buffer and status ring subscriptions; never create a monitor VIF or change
++ * the station vdev, so ordinary Wi-Fi keeps receiving between dwells. */
++int lx_ath11k_awdl_monitor_prepare(struct ieee80211_hw *hw, struct cfg80211_chan_def *home)
++{
++	return 0;
++}
++
++int lx_ath11k_awdl_monitor_up(struct ieee80211_hw *hw)
++{
++	return 0;
++}
++
++extern void lx_ath11k_awdl_monitor_drain(struct ath11k *ar);
++
++int lx_ath11k_awdl_monitor_filter(struct ieee80211_hw *hw, bool enable)
++{
++	struct ath11k *ar = hw->priv;
++	int ret;
++
++	mutex_lock(&ar->conf_mutex);
++	if (enable) {
++		set_bit(ATH11K_FLAG_MONITOR_STARTED, &ar->monitor_flags);
++		ret = ath11k_dp_tx_htt_monitor_mode_ring_config(ar, false);
++		if (ret)
++			clear_bit(ATH11K_FLAG_MONITOR_STARTED, &ar->monitor_flags);
++	} else {
++		ret = ath11k_dp_tx_htt_monitor_mode_ring_config(ar, true);
++		lx_ath11k_awdl_monitor_drain(ar);
++		clear_bit(ATH11K_FLAG_MONITOR_STARTED, &ar->monitor_flags);
++	}
++	if (ret)
++		ath11k_warn(ar->ab, "awdl monitor filter %s failed: %d\n", enable ? "on" : "off", ret);
++	mutex_unlock(&ar->conf_mutex);
++	return ret;
++}
++
++int lx_ath11k_awdl_monitor_delete(struct ieee80211_hw *hw)
++{
++	struct ath11k *ar = hw->priv;
++	int ret = 0;
++
++	mutex_lock(&ar->conf_mutex);
++	if (test_bit(ATH11K_FLAG_MONITOR_STARTED, &ar->monitor_flags)) {
++		ret = ath11k_dp_tx_htt_monitor_mode_ring_config(ar, true);
++		lx_ath11k_awdl_monitor_drain(ar);
++		clear_bit(ATH11K_FLAG_MONITOR_STARTED, &ar->monitor_flags);
++	}
++	mutex_unlock(&ar->conf_mutex);
++	return ret;
++}
++
+ static void ath11k_mac_op_tx(struct ieee80211_hw *hw,
+ 			     struct ieee80211_tx_control *control,
+ 			     struct sk_buff *skb)

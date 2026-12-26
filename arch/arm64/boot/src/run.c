@@ -73,6 +73,7 @@ show_boot_logo(const uint8_t *logo, uint32_t size)
 	flush_dcache(SCREEN.base, SCREEN.base + (uint64_t)SCREEN.stride * SCREEN.height);
 	return y0 + h + h / 3;
 }
+
 static int
 run_kernel(int have_checkpoint, uint64_t checkpoint)
 {
@@ -406,6 +407,16 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 			ba->commandLine[n++] = hex[(address >> shift) & 0xf];
 		}
 		if (n < BOOT_LINE_LENGTH - 1) ba->commandLine[n++] = ' ';
+	}
+	/*
+	 * The kernel runs on this loader's own core (no bootcpu=, or cpus=1): while it does, no
+	 * loader loop is left to answer the block mailbox or USB. Tell the kernel, so that it asks
+	 * nothing of the loader's block service and uses its own UFS driver alone.
+	 */
+	if (kernel_mpidr == this_mpidr) {
+		for (const char *c = "loader_off=1 "; *c && n < BOOT_LINE_LENGTH - 1; c++) {
+			ba->commandLine[n++] = *c;
+		}
 	}
 	if (battery_requested) {
 		static const char prefix[] = "battery_shared_pa=0x";
@@ -787,7 +798,7 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 			}
 		}
 		uint64_t sp_now = (uint64_t)(uintptr_t)__builtin_frame_address(0);
-		clean_dcache(sp_now - 0x2000, sp_now + 0x2000);
+		clean_mapped_dcache(sp_now - 0x2000, sp_now + 0x2000);
 		flush_dcache(phys_base, top);
 		if (checkpoint == CHECKPOINT_SELFTEST) {
 			/* Do not enter the kernel at all: exercise only the return path. */
@@ -822,6 +833,10 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 				return 1;
 			}
 		} else {
+			/* no loader loop runs while the kernel owns this core: the watch page is not one */
+			block_area.watch.magic = 0;
+			clean_dcache((uint64_t)(uintptr_t)&block_area.watch,
+			    (uint64_t)(uintptr_t)&block_area.watch + sizeof(block_area.watch));
 			jump_to_kernel(entry_va + slide, ba_pa);
 		}
 	}

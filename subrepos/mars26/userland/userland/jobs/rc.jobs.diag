@@ -1,0 +1,2 @@
+# Commands run by the launchd job com.annibale.demo (see com.annibale.demo.plist).
+/annibale/bin/annsh &

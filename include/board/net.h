@@ -60,7 +60,11 @@ void hakios_net_link_state_unit(unsigned unit, bool up);
 
 void hakios_net_init(void);            /* the links there are: each looks for its hardware (or its boot-arg) */
 /* an Apple80211 request (SIOCGA80211, SIOCSA80211) for the interface of a radio: board/apple80211.c */
-errno_t hakios_apple80211_ioctl(u_long command, void *data);
+errno_t hakios_apple80211_ioctl(u_long command, void *data, bool awdl);
+errno_t hakios_awdl_services(user_addr_t data, unsigned length);        /* Apple80211 request 120 on awdl0 */
+errno_t hakios_awdl_presence(user_addr_t data, unsigned length);        /* Apple80211 request 415 on awdl0 */
+bool     hakios_awdl_requested(void);                                   /* awdl0 has services to advertise */
+unsigned hakios_awdl_role(void);                                        /* 0 stopped, 1 following, 2 master */
 void hakios_virtio_net_init(void);     /* boot-arg virtio_net=1: QEMU's virtio network device */
 #endif /* KERNEL */
 

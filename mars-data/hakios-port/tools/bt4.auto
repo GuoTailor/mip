@@ -1,0 +1,7 @@
+wait-log 30 bt-uart: identification complete
+wait 12
+cmd tail /private/var/tmp/oslog-boot.txt 120
+cmd ps
+cmd tail /private/var/tmp/oslog-boot.txt 120
+battery 20
+stop
